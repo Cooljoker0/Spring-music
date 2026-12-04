@@ -335,8 +335,8 @@ fun AiCustomizerSheet(
                 }
             }
 
-            if (previewTheme != null) {
-                val pTheme = previewTheme!!
+            val pTheme = previewTheme
+            if (pTheme != null) {
                 Spacer(modifier = Modifier.height(18.dp))
                 LiquidGlassSurface(
                     modifier = Modifier.fillMaxWidth(),

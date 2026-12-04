@@ -11,11 +11,20 @@ interface SongDao {
     @Query("SELECT * FROM saved_songs WHERE isFavorite = 1 ORDER BY title ASC")
     fun getFavorites(): Flow<List<SavedSongEntity>>
 
+    @Query("SELECT * FROM saved_songs WHERE isFavorite = 1 ORDER BY title ASC")
+    suspend fun getFavoritesSync(): List<SavedSongEntity>
+
     @Query("SELECT * FROM saved_songs WHERE isDownloaded = 1 ORDER BY title ASC")
     fun getDownloads(): Flow<List<SavedSongEntity>>
 
+    @Query("SELECT * FROM saved_songs WHERE isDownloaded = 1 ORDER BY title ASC")
+    suspend fun getDownloadsSync(): List<SavedSongEntity>
+
     @Query("SELECT * FROM saved_songs WHERE lastPlayedTimestamp IS NOT NULL ORDER BY lastPlayedTimestamp DESC LIMIT 30")
     fun getRecentlyPlayed(): Flow<List<SavedSongEntity>>
+
+    @Query("SELECT * FROM saved_songs WHERE lastPlayedTimestamp IS NOT NULL ORDER BY lastPlayedTimestamp DESC LIMIT 30")
+    suspend fun getRecentlyPlayedSync(): List<SavedSongEntity>
 
     @Query("SELECT * FROM saved_songs WHERE id = :songId LIMIT 1")
     suspend fun getSongById(songId: String): SavedSongEntity?

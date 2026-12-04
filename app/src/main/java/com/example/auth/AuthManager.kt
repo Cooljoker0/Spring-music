@@ -27,9 +27,27 @@ import kotlinx.coroutines.tasks.await
 
 object AuthManager {
     private const val TAG = "AuthManager"
+    const val ADMIN_EMAIL = "meta58583200@gmail.com"
+    private const val PREFS_NAME = "spring_prefs"
+    private const val KEY_DEV_ADMIN_UNLOCKED = "developer_mode_unlocked"
+
+    private fun getAuthOrNull(): FirebaseAuth? = runCatching { Firebase.auth }.getOrNull()
     private val auth: FirebaseAuth get() = Firebase.auth
 
-    private val _currentUser = MutableStateFlow<FirebaseUser?>(auth.currentUser)
+    fun isAdminEmail(email: String?): Boolean =
+        email?.lowercase()?.trim() == ADMIN_EMAIL
+
+    fun isCurrentUserAdmin(context: Context? = null): Boolean {
+        val currentEmail = getAuthOrNull()?.currentUser?.email
+        if (isAdminEmail(currentEmail)) return true
+        if (context != null) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (prefs.getBoolean(KEY_DEV_ADMIN_UNLOCKED, false)) return true
+        }
+        return false
+    }
+
+    private val _currentUser = MutableStateFlow<FirebaseUser?>(getAuthOrNull()?.currentUser)
     val currentUser: StateFlow<FirebaseUser?> = _currentUser.asStateFlow()
 
     private val _isLoading = MutableStateFlow(false)
@@ -38,9 +56,19 @@ object AuthManager {
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
+    private var listenerAttached = false
+
     init {
-        auth.addAuthStateListener { firebaseAuth ->
-            _currentUser.value = firebaseAuth.currentUser
+        attachListenerIfPossible()
+    }
+
+    private fun attachListenerIfPossible() {
+        if (listenerAttached) return
+        val firebaseAuth = getAuthOrNull() ?: return
+        listenerAttached = true
+        _currentUser.value = firebaseAuth.currentUser
+        firebaseAuth.addAuthStateListener { fa ->
+            _currentUser.value = fa.currentUser
         }
     }
 
@@ -57,7 +85,8 @@ object AuthManager {
         onSuccess: (FirebaseUser) -> Unit = {},
         onUnauthenticated: () -> Unit = {}
     ) {
-        val user = auth.currentUser
+        attachListenerIfPossible()
+        val user = getAuthOrNull()?.currentUser
         if (user != null) {
             _currentUser.value = user
             onSuccess(user)

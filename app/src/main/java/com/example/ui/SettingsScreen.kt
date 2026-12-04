@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -35,23 +36,29 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.DataSaverOn
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Logout
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SignalCellularAlt
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.Verified
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -82,7 +89,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -91,13 +97,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import coil.compose.AsyncImage
+import androidx.core.content.edit
 import com.example.SpringApplication
 import com.example.auth.AuthManager
+import com.example.core.network.AdaptiveNetworkManager
+import com.example.core.perf.ArtworkQualityMode
+import com.example.core.perf.DataSaverPreferences
+import com.example.core.perf.MusicLanguagePreferences
+import com.example.core.perf.PerformanceMonitor
 import com.example.data.local.MediaCacheManager
+import com.example.data.sync.DeltaSyncScheduler
 import com.example.ui.components.BrandSpringLogo
 import com.example.ui.components.IosAuroraSwitch
 import com.example.ui.components.LiquidGlassSurface
+import com.example.ui.components.SpringArtworkImage
 import com.example.ui.theme.AiThemeManager
 import com.example.ui.theme.AppThemePreset
 import com.example.ui.theme.DarkGlassOpaque
@@ -156,9 +169,18 @@ fun SettingsScreen(
     val isPersonalizationEnabled by repository?.isPersonalizationEnabled?.collectAsState() ?: remember { mutableStateOf(true) }
     val feedbackList by repository?.feedbackListFlow?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) }
     val recentPlays by repository?.listeningHistoryFlow?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) }
+    val dataSaverSettings by DataSaverPreferences.settings.collectAsState()
+    val selectedLanguages by MusicLanguagePreferences.selectedLanguages.collectAsState()
+    val networkStatus by AdaptiveNetworkManager.networkStatus.collectAsState()
+    val perfSnapshot by PerformanceMonitor.snapshot.collectAsState()
+    val pendingSyncCount by (repository?.pendingSyncCountFlow?.collectAsState(initial = 0) ?: remember { mutableIntStateOf(0) })
 
+    var showLanguageDialog by remember { mutableStateOf(false) }
     var showStreamingQualityDialog by remember { mutableStateOf(false) }
     var showDownloadQualityDialog by remember { mutableStateOf(false) }
+    var showArtworkQualityDialog by remember { mutableStateOf(false) }
+    var showMobileStreamingCapDialog by remember { mutableStateOf(false) }
+    var showImageCacheLimitDialog by remember { mutableStateOf(false) }
     var showClearHistoryDialog by remember { mutableStateOf(false) }
     var showResetPreferencesDialog by remember { mutableStateOf(false) }
     var showFeedbackManageDialog by remember { mutableStateOf(false) }
@@ -209,9 +231,9 @@ fun SettingsScreen(
         mutableStateOf(prefs.getBoolean("developer_mode_unlocked", false))
     }
     val isAdmin = remember(currentUser, developerModeUnlocked) {
-        val email = currentUser?.email?.lowercase()?.trim()
-        email == "meta58583200@gmail.com" || developerModeUnlocked
+        AuthManager.isAdminEmail(currentUser?.email) || developerModeUnlocked
     }
+    var isSyncingAdminPlaylists by remember { mutableStateOf(false) }
 
     fun refreshCacheSize() {
         scope.launch {
@@ -303,11 +325,11 @@ fun SettingsScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (currentUser != null && !currentUser?.photoUrl?.toString().isNullOrBlank()) {
-                                    AsyncImage(
-                                        model = currentUser?.photoUrl.toString(),
+                                    SpringArtworkImage(
+                                        url = currentUser?.photoUrl.toString(),
                                         contentDescription = "Profile Photo",
-                                        modifier = Modifier.fillMaxSize().clip(CircleShape),
-                                        contentScale = ContentScale.Crop
+                                        sizeDp = 56,
+                                        modifier = Modifier.fillMaxSize().clip(CircleShape)
                                     )
                                 } else if (currentUser != null) {
                                     val initial = (currentUser?.displayName?.takeIf { it.isNotBlank() } ?: currentUser?.email)
@@ -354,6 +376,19 @@ fun SettingsScreen(
                                                 tint = SoftWhite,
                                                 modifier = Modifier.size(16.dp)
                                             )
+                                            if (AuthManager.isAdminEmail(currentUser?.email)) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = "ADMIN",
+                                                    color = MidnightBlack,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(50))
+                                                        .background(SoftWhite)
+                                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                                )
+                                            }
                                         }
                                         Spacer(modifier = Modifier.height(2.dp))
                                     }
@@ -412,15 +447,16 @@ fun SettingsScreen(
                                         .defaultMinSize(minHeight = 48.dp)
                                         .testTag("btn_google_sign_out")
                                 ) {
-                                    Icon(Icons.Default.Logout, contentDescription = null, tint = DestructiveRose, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, tint = DestructiveRose, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Sign Out", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         } else {
-                            if (authError != null) {
+                            val activeAuthError = authError
+                            if (activeAuthError != null) {
                                 Text(
-                                    text = authError!!,
+                                    text = activeAuthError,
                                     color = DestructiveRose,
                                     fontSize = 12.sp,
                                     modifier = Modifier.padding(bottom = 8.dp)
@@ -618,7 +654,7 @@ fun SettingsScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.VolumeUp, contentDescription = null, tint = Silver, modifier = Modifier.size(20.dp))
+                                Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, tint = Silver, modifier = Modifier.size(20.dp))
                                 Spacer(modifier = Modifier.width(16.dp))
                                 Text("Playback Volume", color = SoftWhite, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                             }
@@ -692,7 +728,7 @@ fun SettingsScreen(
                         checked = stopOnTaskRemoved,
                         onCheckedChange = { newVal ->
                             stopOnTaskRemoved = newVal
-                            prefs.edit().putBoolean("stop_on_task_removed", newVal).apply()
+                            prefs.edit { putBoolean("stop_on_task_removed", newVal) }
                             scope.launch {
                                 firestoreSyncManager?.saveSettings(stopOnTaskRemoved = newVal)
                             }
@@ -745,6 +781,28 @@ fun SettingsScreen(
                             }
                         }
                     }
+                }
+            }
+
+            // 4b. Music & Content Languages
+            item {
+                SettingsSectionHeader("Music & Content Languages")
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Graphite)
+                        .border(0.75.dp, WhiteHighlightSoft, RoundedCornerShape(18.dp))
+                ) {
+                    SettingsNavigationRow(
+                        icon = Icons.Default.Language,
+                        title = "Music Languages",
+                        subtitle = "Choose which language songs appear & play",
+                        valueText = MusicLanguagePreferences.formatSelectionSummary(selectedLanguages),
+                        onClick = { showLanguageDialog = true },
+                        modifier = Modifier.testTag("row_music_languages")
+                    )
                 }
             }
 
@@ -864,6 +922,173 @@ fun SettingsScreen(
                 }
             }
 
+            // 5b. Data Saver & Network Adaptation
+            item {
+                SettingsSectionHeader("Data Saver & Network")
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Graphite)
+                        .border(0.75.dp, WhiteHighlightSoft, RoundedCornerShape(18.dp))
+                ) {
+                    SettingsSwitchRow(
+                        title = "Data Saver Mode",
+                        subtitle = if (dataSaverSettings.dataSaverEnabled) {
+                            "Active: 96kbps cap, thumbnail-first art, preload off"
+                        } else {
+                            "Adaptively optimize artwork, preloading, and streaming quality"
+                        },
+                        checked = dataSaverSettings.dataSaverEnabled,
+                        onCheckedChange = { enabled ->
+                            DataSaverPreferences.setDataSaverEnabled(enabled)
+                            DeltaSyncScheduler.schedulePeriodicSync(context)
+                            playerManager?.setAudioQuality(currentQuality)
+                        }
+                    )
+                    HorizontalDivider(color = WhiteHighlightSoft, thickness = 0.5.dp, modifier = Modifier.padding(horizontal = 16.dp))
+
+                    SettingsNavigationRow(
+                        icon = Icons.Default.Image,
+                        title = "Artwork Quality",
+                        valueText = dataSaverSettings.artworkQuality.label,
+                        onClick = { showArtworkQualityDialog = true }
+                    )
+                    HorizontalDivider(color = WhiteHighlightSoft, thickness = 0.5.dp, modifier = Modifier.padding(horizontal = 16.dp))
+
+                    SettingsNavigationRow(
+                        icon = Icons.Default.SignalCellularAlt,
+                        title = "Mobile Data Streaming Cap",
+                        valueText = dataSaverSettings.mobileDataStreamingCap,
+                        onClick = { showMobileStreamingCapDialog = true }
+                    )
+                    HorizontalDivider(color = WhiteHighlightSoft, thickness = 0.5.dp, modifier = Modifier.padding(horizontal = 16.dp))
+
+                    SettingsNavigationRow(
+                        icon = Icons.Default.DataSaverOn,
+                        title = "Artwork Cache Limit",
+                        valueText = "${dataSaverSettings.imageCacheLimitMb} MB",
+                        onClick = { showImageCacheLimitDialog = true }
+                    )
+                    HorizontalDivider(color = WhiteHighlightSoft, thickness = 0.5.dp, modifier = Modifier.padding(horizontal = 16.dp))
+
+                    SettingsSwitchRow(
+                        title = "Disable Automatic Preloading",
+                        subtitle = "Avoid background next-track audio pre-buffering",
+                        checked = dataSaverSettings.disableAutoPreload,
+                        onCheckedChange = { DataSaverPreferences.setDisableAutoPreload(it) }
+                    )
+                    HorizontalDivider(color = WhiteHighlightSoft, thickness = 0.5.dp, modifier = Modifier.padding(horizontal = 16.dp))
+
+                    SettingsSwitchRow(
+                        title = "Reduce Background Sync",
+                        subtitle = "Extend sync intervals and skip non-essential polling",
+                        checked = dataSaverSettings.reduceBackgroundSync,
+                        onCheckedChange = {
+                            DataSaverPreferences.setReduceBackgroundSync(it)
+                            DeltaSyncScheduler.schedulePeriodicSync(context)
+                        }
+                    )
+                    HorizontalDivider(color = WhiteHighlightSoft, thickness = 0.5.dp, modifier = Modifier.padding(horizontal = 16.dp))
+
+                    SettingsSwitchRow(
+                        title = "Restrict Mobile Data Usage",
+                        subtitle = "Run background sync only on unmetered Wi-Fi",
+                        checked = dataSaverSettings.restrictMobileDataUsage,
+                        onCheckedChange = {
+                            DataSaverPreferences.setRestrictMobileDataUsage(it)
+                            DeltaSyncScheduler.schedulePeriodicSync(context)
+                        }
+                    )
+                }
+            }
+
+            // 5c. Performance & Network Telemetry
+            item {
+                SettingsSectionHeader("Performance & Telemetry")
+                LiquidGlassSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .testTag("card_performance_telemetry"),
+                    shape = RoundedCornerShape(18.dp),
+                    elevation = 8.dp
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Default.Speed, contentDescription = null, tint = SoftWhite, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Network: ${networkStatus.label} (${networkStatus.tier.name})",
+                                    color = SoftWhite,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = perfSnapshot.formatBytes(),
+                                color = Silver,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        TelemetryStatRow("Cold / Warm Startup", "${perfSnapshot.coldStartupMs} ms / ${perfSnapshot.warmStartupMs} ms")
+                        TelemetryStatRow("Home Display (TTID)", "${perfSnapshot.homeDisplayTimeMs} ms")
+                        TelemetryStatRow("Avg API / Artwork", "${perfSnapshot.avgApiLatencyMs} ms / ${perfSnapshot.avgArtworkLoadMs} ms")
+                        TelemetryStatRow("Cache Hits / Dedup / Retries", "${perfSnapshot.apiCacheHitCount} / ${perfSnapshot.apiDeduplicatedCount} / ${perfSnapshot.apiRetryCount}")
+                        TelemetryStatRow("Audio Start / Rebuffers / Recoveries", "${perfSnapshot.lastAudioStartLatencyMs} ms / ${perfSnapshot.rebufferCount} / ${perfSnapshot.recoveredPlaybackErrors}")
+                        TelemetryStatRow(
+                            "Traffic (API / Art / Audio)",
+                            "${perfSnapshot.formatBytes(perfSnapshot.apiBytesDownloaded)} / ${perfSnapshot.formatBytes(perfSnapshot.artworkBytesDownloaded)} / ${perfSnapshot.formatBytes(perfSnapshot.audioBytesDownloaded)}"
+                        )
+                        TelemetryStatRow("Pending Delta Sync Queue", "$pendingSyncCount change(s)")
+
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    DeltaSyncScheduler.enqueueImmediateDeltaSync(context)
+                                    Toast.makeText(context, "Delta sync queued", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.weight(1f).height(48.dp),
+                                shape = RoundedCornerShape(50),
+                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = GraphiteElevated)
+                            ) {
+                                Icon(Icons.Default.CloudSync, contentDescription = null, tint = SoftWhite, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Sync Changes", color = SoftWhite, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            }
+                            Button(
+                                onClick = { PerformanceMonitor.resetSessionStats() },
+                                modifier = Modifier.weight(1f).height(48.dp),
+                                shape = RoundedCornerShape(50),
+                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = GraphiteElevated)
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, tint = Silver, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Reset Stats", color = Silver, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+
             // 6. Storage & Cache
             item {
                 SettingsSectionHeader("Storage & Cache")
@@ -957,7 +1182,7 @@ fun SettingsScreen(
                                             versionTapCount++
                                             if (versionTapCount >= 5) {
                                                 developerModeUnlocked = true
-                                                prefs.edit().putBoolean("developer_mode_unlocked", true).apply()
+                                                prefs.edit { putBoolean("developer_mode_unlocked", true) }
                                                 Toast.makeText(context, "Admin OTA Pusher unlocked", Toast.LENGTH_SHORT).show()
                                             }
                                         }
@@ -1000,28 +1225,30 @@ fun SettingsScreen(
                         }
                     }
 
-                    if (!updateStatusMsg.isNullOrBlank()) {
+                    val activeUpdateMsg = updateStatusMsg
+                    if (!activeUpdateMsg.isNullOrBlank()) {
                         Spacer(modifier = Modifier.height(10.dp))
-                        val isErr = updateStatusMsg!!.contains("Error", true) ||
-                            updateStatusMsg!!.contains("404") ||
-                            updateStatusMsg!!.contains("failed", true)
+                        val isErr = activeUpdateMsg.contains("Error", true) ||
+                            activeUpdateMsg.contains("404") ||
+                            activeUpdateMsg.contains("failed", true)
                         Text(
-                            text = updateStatusMsg!!,
+                            text = activeUpdateMsg,
                             color = if (isErr) DestructiveRose else Silver,
                             fontSize = 12.sp
                         )
                     }
 
-                    if (updateAvailable != null) {
+                    val pendingUpdate = updateAvailable
+                    if (pendingUpdate != null) {
                         Spacer(modifier = Modifier.height(12.dp))
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
-                                onClick = { AppUpdateManager.downloadAndInstall(context, updateAvailable!!) },
+                                onClick = { AppUpdateManager.downloadAndInstall(context, pendingUpdate) },
                                 modifier = Modifier.weight(1f).height(48.dp),
                                 shape = RoundedCornerShape(50),
                                 colors = ButtonDefaults.buttonColors(containerColor = SoftWhite, contentColor = MidnightBlack)
                             ) {
-                                Text("Install v${updateAvailable!!.versionName}", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                Text("Install v${pendingUpdate.versionName}", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                             }
                             Button(
                                 onClick = { AppUpdateManager.dismissUpdate() },
@@ -1154,9 +1381,10 @@ fun SettingsScreen(
                                     )
                                     Text("Force Broadcast", color = SoftWhite, fontSize = 13.sp)
                                 }
-                                if (pushFeedbackMsg != null) {
+                                val activePushMsg = pushFeedbackMsg
+                                if (activePushMsg != null) {
                                     Text(
-                                        text = pushFeedbackMsg!!,
+                                        text = activePushMsg,
                                         color = if (pushFeedbackSuccess) SoftWhite else DestructiveRose,
                                         fontSize = 12.sp
                                     )
@@ -1225,6 +1453,57 @@ fun SettingsScreen(
                                 }
                             }
                         }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "Admin Account Active: Playlists you create or import automatically appear on Home for all listeners.",
+                            color = Silver,
+                            fontSize = 12.sp
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Button(
+                            onClick = {
+                                isSyncingAdminPlaylists = true
+                                scope.launch {
+                                    val count = repository?.publishAllUserPlaylistsToHome() ?: 0
+                                    isSyncingAdminPlaylists = false
+                                    Toast.makeText(
+                                        context,
+                                        if (count > 0) "Published $count playlist${if (count == 1) "" else "s"} to Home"
+                                        else "No playlists published (check connection)",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            },
+                            enabled = !isSyncingAdminPlaylists,
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("btn_admin_publish_playlists"),
+                            colors = ButtonDefaults.buttonColors(containerColor = GraphiteElevated, contentColor = SoftWhite)
+                        ) {
+                            Text(
+                                text = if (isSyncingAdminPlaylists) "Publishing Playlists..." else "Publish My Playlists to Home",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        if (developerModeUnlocked && !AuthManager.isAdminEmail(currentUser?.email)) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            TextButton(
+                                onClick = {
+                                    developerModeUnlocked = false
+                                    prefs.edit { putBoolean("developer_mode_unlocked", false) }
+                                    Toast.makeText(context, "Admin mode locked", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
+                            ) {
+                                Text("Lock Admin Mode", color = Silver, fontSize = 12.sp)
+                            }
+                        }
                     }
                 }
             }
@@ -1264,6 +1543,165 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showLanguageDialog) {
+        var draftSelection by remember(showLanguageDialog) { mutableStateOf(selectedLanguages) }
+        AlertDialog(
+            onDismissRequest = { showLanguageDialog = false },
+            containerColor = DarkGlassOpaque,
+            title = {
+                Column {
+                    Text(
+                        text = "Music Languages",
+                        fontFamily = DisplayFontFamily,
+                        color = SoftWhite,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Select languages for Home, Explore, Radio & Autoplay",
+                        color = Silver,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Normal
+                    )
+                }
+            },
+            text = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    val isAllSelected = draftSelection.isEmpty()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isAllSelected) WhiteHighlightSoft else Color.Transparent)
+                            .clickable { draftSelection = emptySet() }
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                            .testTag("lang_option_all"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = isAllSelected,
+                            onCheckedChange = { draftSelection = emptySet() },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = SoftWhite,
+                                checkmarkColor = MidnightBlack,
+                                uncheckedColor = Silver
+                            )
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "All Languages",
+                                color = SoftWhite,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Show songs in every language without filtering",
+                                color = Silver,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(
+                        color = WhiteHighlightSoft,
+                        thickness = 0.5.dp,
+                        modifier = Modifier.padding(vertical = 6.dp)
+                    )
+
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 340.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        items(
+                            items = MusicLanguagePreferences.SUPPORTED_LANGUAGES,
+                            key = { it.id }
+                        ) { opt ->
+                            val isChecked = draftSelection.contains(opt.id)
+                            val toggle: () -> Unit = {
+                                draftSelection = if (isChecked) {
+                                    draftSelection - opt.id
+                                } else {
+                                    draftSelection + opt.id
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (isChecked) WhiteHighlightSoft else Color.Transparent)
+                                    .clickable { toggle() }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .testTag("lang_option_${opt.id}"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = { toggle() },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = SoftWhite,
+                                        checkmarkColor = MidnightBlack,
+                                        uncheckedColor = Silver
+                                    )
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = opt.displayName,
+                                        color = if (isChecked) SoftWhite else Silver,
+                                        fontSize = 15.sp,
+                                        fontWeight = if (isChecked) FontWeight.SemiBold else FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = opt.subtitle,
+                                        color = MutedGrey,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (repository != null) {
+                            repository.setPreferredLanguages(draftSelection)
+                        } else {
+                            MusicLanguagePreferences.setSelectedLanguages(draftSelection)
+                        }
+                        showLanguageDialog = false
+                        Toast.makeText(
+                            context,
+                            "Music languages: ${MusicLanguagePreferences.formatSelectionSummary(draftSelection)}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("btn_apply_languages")
+                ) {
+                    Text("Apply", color = SoftWhite, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showLanguageDialog = false },
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                ) {
+                    Text("Cancel", color = Silver)
+                }
+            }
+        )
     }
 
     if (showStreamingQualityDialog) {
@@ -1418,6 +1856,130 @@ fun SettingsScreen(
         )
     }
 
+    if (showArtworkQualityDialog) {
+        AlertDialog(
+            onDismissRequest = { showArtworkQualityDialog = false },
+            containerColor = DarkGlassOpaque,
+            title = { Text("Artwork Quality", fontFamily = DisplayFontFamily, color = SoftWhite, fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    ArtworkQualityMode.entries.forEach { mode ->
+                        val isSel = dataSaverSettings.artworkQuality == mode
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clickable {
+                                    DataSaverPreferences.setArtworkQuality(mode)
+                                    showArtworkQualityDialog = false
+                                }
+                                .padding(vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                mode.label,
+                                color = if (isSel) SoftWhite else Silver,
+                                fontSize = 15.sp,
+                                fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                            if (isSel) Icon(Icons.Default.Check, contentDescription = null, tint = SoftWhite)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showArtworkQualityDialog = false }) {
+                    Text("Close", color = Silver)
+                }
+            }
+        )
+    }
+
+    if (showMobileStreamingCapDialog) {
+        val options = listOf("Auto", "96kbps", "128kbps", "160kbps", "320kbps")
+        AlertDialog(
+            onDismissRequest = { showMobileStreamingCapDialog = false },
+            containerColor = DarkGlassOpaque,
+            title = { Text("Mobile Data Streaming Cap", fontFamily = DisplayFontFamily, color = SoftWhite, fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    options.forEach { cap ->
+                        val isSel = dataSaverSettings.mobileDataStreamingCap == cap
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clickable {
+                                    DataSaverPreferences.setMobileDataStreamingCap(cap)
+                                    playerManager?.setAudioQuality(currentQuality)
+                                    showMobileStreamingCapDialog = false
+                                }
+                                .padding(vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                cap,
+                                color = if (isSel) SoftWhite else Silver,
+                                fontSize = 15.sp,
+                                fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                            if (isSel) Icon(Icons.Default.Check, contentDescription = null, tint = SoftWhite)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showMobileStreamingCapDialog = false }) {
+                    Text("Close", color = Silver)
+                }
+            }
+        )
+    }
+
+    if (showImageCacheLimitDialog) {
+        val limits = listOf(32, 64, 128)
+        AlertDialog(
+            onDismissRequest = { showImageCacheLimitDialog = false },
+            containerColor = DarkGlassOpaque,
+            title = { Text("Artwork Disk Cache Limit", fontFamily = DisplayFontFamily, color = SoftWhite, fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    limits.forEach { limitMb ->
+                        val isSel = dataSaverSettings.imageCacheLimitMb == limitMb
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clickable {
+                                    DataSaverPreferences.setImageCacheLimitMb(limitMb)
+                                    app?.refreshImageLoaderConfig()
+                                    showImageCacheLimitDialog = false
+                                }
+                                .padding(vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "$limitMb MB",
+                                color = if (isSel) SoftWhite else Silver,
+                                fontSize = 15.sp,
+                                fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                            if (isSel) Icon(Icons.Default.Check, contentDescription = null, tint = SoftWhite)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showImageCacheLimitDialog = false }) {
+                    Text("Close", color = Silver)
+                }
+            }
+        )
+    }
+
     if (showHistoryDialog) {
         AlertDialog(
             onDismissRequest = { showHistoryDialog = false },
@@ -1447,6 +2009,34 @@ fun SettingsScreen(
 }
 
 @Composable
+private fun TelemetryStatRow(label: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            color = Silver,
+            fontSize = 12.sp,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = value,
+            color = SoftWhite,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
 private fun SettingsSectionHeader(title: String) {
     Text(
         text = title,
@@ -1462,10 +2052,12 @@ private fun SettingsNavigationRow(
     icon: ImageVector,
     title: String,
     valueText: String,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null
 ) {
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 52.dp)
             .clickable { onClick() }
@@ -1474,14 +2066,32 @@ private fun SettingsNavigationRow(
     ) {
         Icon(imageVector = icon, contentDescription = null, tint = Silver, modifier = Modifier.size(20.dp))
         Spacer(modifier = Modifier.width(16.dp))
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(
+                text = title,
+                color = SoftWhite,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    color = Silver,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
         Text(
-            text = title,
-            color = SoftWhite,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.weight(1f)
+            text = valueText,
+            color = Silver,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 140.dp)
         )
-        Text(text = valueText, color = Silver, fontSize = 12.sp)
         Spacer(modifier = Modifier.width(6.dp))
         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = MutedGrey, modifier = Modifier.size(18.dp))
     }

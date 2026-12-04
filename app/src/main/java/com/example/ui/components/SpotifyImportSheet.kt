@@ -1,6 +1,8 @@
 package com.example.ui.components
 
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,6 +28,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
@@ -57,7 +60,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -67,15 +69,17 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import com.example.data.importer.AmazonImportPhase
+import com.example.data.importer.AmazonPlaylistUrlValidator
+import com.example.data.importer.AmazonUrlValidationResult
 import com.example.data.model.Playlist
+import com.example.data.network.SpotifyImporter
 import com.example.data.repository.MusicRepository
 import com.example.ui.theme.DarkGlass
 import com.example.ui.theme.DeepBlack
 import com.example.ui.theme.DestructiveRose
 import com.example.ui.theme.DisplayFontFamily
 import com.example.ui.theme.Graphite
-import com.example.ui.theme.LocalAppCustomTheme
 import com.example.ui.theme.MidnightBlack
 import com.example.ui.theme.MutedGrey
 import com.example.ui.theme.Silver
@@ -97,43 +101,97 @@ fun SpotifyImportSheet(
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
-    val theme = LocalAppCustomTheme.current
 
     val importStatus by repository.importStatus.collectAsState()
+    val amazonManager = repository.amazonImportManager
+    val amazonState by amazonManager.sessionState.collectAsState()
+    val amazonSavedCheckpoint by amazonManager.savedCheckpointSummary.collectAsState()
 
     var inputQuery by remember { mutableStateOf("") }
     var isSearchingPlaylists by remember { mutableStateOf(false) }
     var searchedPlaylists by remember { mutableStateOf<List<Playlist>>(emptyList()) }
     var hasSearched by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
+    var isImportingLocal by remember { mutableStateOf(false) }
 
-    val isImporting = importStatus.isImporting
+    val localAudioPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            scope.launch {
+                isImportingLocal = true
+                val imported = repository.importLocalAudioFiles(uris)
+                isImportingLocal = false
+                if (imported.isNotEmpty()) {
+                    Toast.makeText(
+                        context,
+                        "Imported ${imported.size} song${if (imported.size == 1) "" else "s"} to Downloaded Music",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    onDismiss()
+                } else {
+                    Toast.makeText(
+                        context,
+                        "Could not read selected audio files",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+
+    val isImporting = importStatus.isImporting || amazonState.phase == AmazonImportPhase.VALIDATING ||
+        amazonState.phase == AmazonImportPhase.EXTRACTING || amazonState.phase == AmazonImportPhase.MATCHING
     val progressPercent = if (importStatus.totalTracks > 0) {
         (importStatus.currentTrack.toFloat() / importStatus.totalTracks.toFloat()).coerceIn(0.05f, 1f)
     } else 0.1f
 
     val errorMessage = localError ?: importStatus.errorMessage
 
+    fun isSpotifyInput(text: String): Boolean {
+        val trimmed = text.trim()
+        return trimmed.contains("spotify.com", ignoreCase = true) ||
+            trimmed.contains("spotify.link", ignoreCase = true) ||
+            trimmed.startsWith("spotify:", ignoreCase = true) ||
+            trimmed.matches(Regex("^[a-zA-Z0-9]{22}$"))
+    }
+
     fun isUrl(text: String): Boolean {
         val trimmed = text.trim()
         return trimmed.startsWith("http://", ignoreCase = true) ||
             trimmed.startsWith("https://", ignoreCase = true) ||
-            trimmed.contains("spotify.com") ||
-            trimmed.contains("spotify.link") ||
-            trimmed.matches(Regex("^[a-zA-Z0-9]{22}$"))
+            AmazonPlaylistUrlValidator.looksLikeAmazonInput(trimmed) ||
+            isSpotifyInput(trimmed)
     }
 
     fun submitQuery(query: String) {
         val trimmed = query.trim()
         if (trimmed.isBlank()) {
-            localError = "Please enter a playlist name or paste a link"
+            localError = "Please enter a playlist name or paste a Spotify or Amazon Music link"
             return
         }
         keyboardController?.hide()
         localError = null
 
-        if (isUrl(trimmed)) {
-            val finalUrl = if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+        if (AmazonPlaylistUrlValidator.looksLikeAmazonInput(trimmed)) {
+            when (val validation = amazonManager.run { AmazonPlaylistUrlValidator.validate(trimmed) }) {
+                is AmazonUrlValidationResult.Invalid -> {
+                    localError = validation.reason
+                }
+                is AmazonUrlValidationResult.Valid -> {
+                    searchedPlaylists = emptyList()
+                    hasSearched = false
+                    amazonManager.startImportFromUrl(trimmed)
+                }
+            }
+            return
+        }
+
+        if (isSpotifyInput(trimmed)) {
+            val finalUrl = if (!trimmed.startsWith("http://", true) &&
+                !trimmed.startsWith("https://", true) &&
+                !trimmed.startsWith("spotify:", true)
+            ) {
                 if (trimmed.contains("playlist/")) {
                     "https://open.spotify.com/$trimmed"
                 } else {
@@ -142,21 +200,34 @@ fun SpotifyImportSheet(
             } else {
                 trimmed
             }
+            val validSpotify = SpotifyImporter.parsePlaylistId(finalUrl) != null ||
+                SpotifyImporter.parseTrackId(finalUrl) != null ||
+                finalUrl.contains("spotify.link", ignoreCase = true)
+            if (!validSpotify) {
+                localError = "Please paste a valid public Spotify playlist or song URL."
+                return
+            }
             repository.startBackgroundImport(finalUrl)
             Toast.makeText(context, "Playlist URL import started! Running in background...", Toast.LENGTH_SHORT).show()
-        } else {
-            scope.launch {
-                isSearchingPlaylists = true
-                hasSearched = true
-                try {
-                    val results = repository.searchPlaylists(trimmed)
-                    searchedPlaylists = results
-                } catch (e: Exception) {
-                    searchedPlaylists = emptyList()
-                    localError = "Failed to search playlists: ${e.message}"
-                } finally {
-                    isSearchingPlaylists = false
-                }
+            return
+        }
+
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            localError = "Unsupported URL. Paste a public Amazon Music playlist link (music.amazon.com/playlists/... or /user-playlists/...) or a Spotify playlist link."
+            return
+        }
+
+        scope.launch {
+            isSearchingPlaylists = true
+            hasSearched = true
+            try {
+                val results = repository.searchPlaylists(trimmed)
+                searchedPlaylists = results
+            } catch (e: Exception) {
+                searchedPlaylists = emptyList()
+                localError = "Failed to search playlists: ${e.message}"
+            } finally {
+                isSearchingPlaylists = false
             }
         }
     }
@@ -205,7 +276,7 @@ fun SpotifyImportSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Import Playlist",
+                        text = "Import Songs & Playlists",
                         fontFamily = DisplayFontFamily,
                         color = SoftWhite,
                         fontSize = 20.sp,
@@ -213,7 +284,7 @@ fun SpotifyImportSheet(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "Search by name or paste any playlist link",
+                        text = "Search playlists, paste a Spotify or Amazon Music link, or pick audio files",
                         color = Silver,
                         fontSize = 12.sp
                     )
@@ -245,7 +316,7 @@ fun SpotifyImportSheet(
                 },
                 placeholder = {
                     Text(
-                        text = "Search playlist name or paste link...",
+                        text = "Search playlist or paste Spotify / Amazon Music link...",
                         color = MutedGrey,
                         fontSize = 13.sp
                     )
@@ -324,6 +395,11 @@ fun SpotifyImportSheet(
             Spacer(modifier = Modifier.height(10.dp))
 
             if (isUrl(inputQuery)) {
+                val urlActionLabel = when {
+                    AmazonPlaylistUrlValidator.looksLikeAmazonInput(inputQuery) -> "Import Amazon Music Playlist"
+                    isSpotifyInput(inputQuery) -> "Import Spotify Link"
+                    else -> "Validate & Import Link"
+                }
                 Button(
                     onClick = { submitQuery(inputQuery) },
                     enabled = !isImporting,
@@ -334,7 +410,7 @@ fun SpotifyImportSheet(
                         .height(48.dp)
                         .testTag("btn_import_url")
                 ) {
-                    Text("Import Playlist Link", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Text(urlActionLabel, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 }
                 Spacer(modifier = Modifier.height(10.dp))
             } else if (inputQuery.isNotBlank() && !hasSearched) {
@@ -399,7 +475,65 @@ fun SpotifyImportSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(12.dp))
+
+            LiquidGlassSurface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = !isImportingLocal) {
+                        localAudioPicker.launch(arrayOf("audio/*"))
+                    }
+                    .testTag("btn_import_local_audio_sheet"),
+                shape = RoundedCornerShape(14.dp),
+                elevation = 6.dp
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 52.dp)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(WhiteHighlightSoft),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isImportingLocal) {
+                            CircularProgressIndicator(
+                                color = SoftWhite,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.AudioFile,
+                                contentDescription = "Import Local Audio",
+                                tint = SoftWhite,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isImportingLocal) "Importing Audio Files..." else "Import Songs from Device",
+                            color = SoftWhite,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Add MP3, FLAC, WAV, or M4A files to Downloaded Music",
+                            color = Silver,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
 
             if (errorMessage != null) {
                 Text(
@@ -410,7 +544,81 @@ fun SpotifyImportSheet(
                 Spacer(modifier = Modifier.height(8.dp))
             }
 
-            if (isSearchingPlaylists) {
+            val isAmazonSessionActive = amazonState.phase != AmazonImportPhase.IDLE
+            val cp = amazonSavedCheckpoint
+            if (isAmazonSessionActive) {
+                AmazonImportPreviewCard(
+                    state = amazonState,
+                    onPauseOrCancel = { amazonManager.pauseOrCancelImport() },
+                    onResume = { amazonManager.resumeImport() },
+                    onRetryExtraction = {
+                        val retryUrl = amazonState.rawUrl.ifBlank { amazonState.canonicalUrl }
+                        if (retryUrl.isNotBlank()) {
+                            amazonManager.startImportFromUrl(retryUrl, forceRefresh = true)
+                        }
+                    },
+                    onRetryUnmatched = { amazonManager.retryUnmatchedTracks() },
+                    onRetrySingleTrack = { orderIdx -> amazonManager.retrySingleTrack(orderIdx) },
+                    onConfirmCreatePlaylist = {
+                        scope.launch {
+                            amazonManager.confirmAndSavePlaylist()
+                        }
+                    },
+                    onDiscard = { amazonManager.discardSession() },
+                    onOpenCompletedPlaylist = { completed ->
+                        onPlaylistImported(completed)
+                        amazonManager.discardSession()
+                        onDismiss()
+                    },
+                    onContinueInBackground = onDismiss
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+            } else if (cp != null && cp.tracks.isNotEmpty()) {
+                LiquidGlassSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { amazonManager.resumeImport() }
+                        .testTag("card_resume_amazon_checkpoint"),
+                    shape = RoundedCornerShape(14.dp),
+                    elevation = 6.dp
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Resume Interrupted Amazon Import",
+                                color = SoftWhite,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "${cp.playlistTitle.ifBlank { "Amazon Playlist" }} • ${cp.matchedCount}/${cp.totalTracks} matched",
+                                color = Silver,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Resume",
+                            color = SoftWhite,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            if (isAmazonSessionActive) {
+                // Keep focus on the live Amazon Music extraction/preview card
+            } else if (isSearchingPlaylists) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -459,10 +667,10 @@ fun SpotifyImportSheet(
                             modifier = Modifier.weight(1f)
                         ) {
                             if (playlist.coverUrl.isNotBlank()) {
-                                AsyncImage(
-                                    model = playlist.coverUrl,
+                                SpringArtworkImage(
+                                    url = playlist.coverUrl,
                                     contentDescription = playlist.title,
-                                    contentScale = ContentScale.Crop,
+                                    sizeDp = 46,
                                     modifier = Modifier
                                         .size(46.dp)
                                         .clip(RoundedCornerShape(10.dp))
@@ -670,7 +878,7 @@ fun SpotifyImportSheet(
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = "Search any playlist or paste a Spotify URL above to build it in your Library.",
+                        text = "Search any playlist or paste a Spotify or Amazon Music share URL above to build it in your Library.",
                         color = Silver,
                         fontSize = 12.sp,
                         lineHeight = 16.sp
@@ -680,8 +888,8 @@ fun SpotifyImportSheet(
                 Spacer(modifier = Modifier.height(10.dp))
             }
 
-            if (importStatus.completedPlaylist != null) {
-                val completed = importStatus.completedPlaylist!!
+            val completed = importStatus.completedPlaylist
+            if (completed != null) {
                 LiquidGlassSurface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),

@@ -10,7 +10,6 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,10 +36,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.LibraryMusic
@@ -58,6 +59,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -79,11 +81,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.example.SpringApplication
 import com.example.auth.AuthManager
+import com.example.core.network.AdaptiveNetworkManager
+import com.example.core.network.NetworkTier
+import com.example.core.perf.DataSaverPreferences
 import com.example.data.model.Playlist
 import com.example.data.model.Song
+import com.example.data.importer.AmazonImportPhase
+import com.example.data.importer.AmazonImportSessionState
 import com.example.data.repository.PlaylistImportStatus
 import com.example.ui.components.AiCustomizerSheet
 import com.example.ui.components.AppUpdateDialog
@@ -91,6 +97,7 @@ import com.example.ui.components.FullPlayerSheet
 import com.example.ui.components.LiquidGlassSurface
 import com.example.ui.components.MiniPlayer
 import com.example.ui.components.SpotifyImportSheet
+import com.example.ui.components.SpringArtworkImage
 import com.example.ui.theme.DarkGlassOpaque
 import com.example.ui.theme.DestructiveRose
 import com.example.ui.theme.DisplayFontFamily
@@ -117,7 +124,9 @@ enum class MainTab(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainScreen() {
+fun MainScreen(
+    onFirstHomeFrame: () -> Unit = {}
+) {
     val context = LocalContext.current
     val app = context.applicationContext as? SpringApplication
     val playerManager = app?.playerManager
@@ -148,8 +157,17 @@ fun MainScreen() {
     val autoplayStatusLabel by playerManager?.autoplayStatusLabel?.collectAsState() ?: remember { mutableStateOf<String?>(null) }
     val updateAvailable by AppUpdateManager.updateAvailable.collectAsState()
     val importStatus by repository?.importStatus?.collectAsState() ?: remember { mutableStateOf(PlaylistImportStatus()) }
+    val amazonImportState by repository?.amazonImportManager?.sessionState?.collectAsState()
+        ?: remember { mutableStateOf(AmazonImportSessionState()) }
     val similarSongs by repository?.similarSongsState?.collectAsState() ?: remember { mutableStateOf(emptyList()) }
     val userPlaylists by repository?.getUserPlaylists()?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) }
+    val networkStatus by AdaptiveNetworkManager.networkStatus.collectAsState()
+    val dataSaver by DataSaverPreferences.settings.collectAsState()
+    val pendingSyncCount by repository?.pendingSyncCountFlow?.collectAsState(initial = 0) ?: remember { mutableIntStateOf(0) }
+
+    SideEffect {
+        onFirstHomeFrame()
+    }
 
     LaunchedEffect(Unit) {
         AuthManager.attemptAutoSignIn(context, scope)
@@ -247,8 +265,80 @@ fun MainScreen() {
                                 )
                             )
                     ) {
-                        // Background Playlist Import Status Strip
-                        if (importStatus.isImporting || importStatus.completedPlaylist != null || importStatus.errorMessage != null) {
+                        // Lightweight Monochrome Offline / Slow-Network Indicator
+                        val showConnectivityChip = networkStatus.tier == NetworkTier.OFFLINE ||
+                            networkStatus.tier == NetworkTier.SLOW
+                        if (showConnectivityChip) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = if (useNavigationRail) 24.dp else 14.dp, vertical = 4.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                LiquidGlassSurface(
+                                    modifier = Modifier
+                                        .widthIn(max = 680.dp)
+                                        .fillMaxWidth()
+                                        .testTag("banner_network_status"),
+                                    shape = RoundedCornerShape(14.dp),
+                                    elevation = 8.dp
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = if (networkStatus.tier == NetworkTier.OFFLINE) {
+                                                Icons.Default.CloudOff
+                                            } else {
+                                                Icons.Default.SignalCellularAlt
+                                            },
+                                            contentDescription = null,
+                                            tint = if (networkStatus.tier == NetworkTier.OFFLINE) SoftWhite else Silver,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        val statusMsg = when {
+                                            networkStatus.tier == NetworkTier.OFFLINE && pendingSyncCount > 0 ->
+                                                "Offline Mode • Local library ready • $pendingSyncCount sync queued"
+                                            networkStatus.tier == NetworkTier.OFFLINE ->
+                                                "Offline Mode • Showing cached & downloaded library"
+                                            dataSaver.dataSaverEnabled ->
+                                                "${networkStatus.label} • Data Saver optimizing bitrate & thumbnails"
+                                            else ->
+                                                "Weak Network (${networkStatus.label}) • Fast low-data mode active"
+                                        }
+                                        Text(
+                                            text = statusMsg,
+                                            color = SoftWhite,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Background Playlist Import Status Strip (Spotify & Amazon Music)
+                        val showAmazonStrip = !importStatus.isImporting &&
+                            importStatus.completedPlaylist == null &&
+                            importStatus.errorMessage == null &&
+                            amazonImportState.phase != AmazonImportPhase.IDLE &&
+                            !showImportSheet
+
+                        val stripIsImporting = importStatus.isImporting ||
+                            amazonImportState.phase == AmazonImportPhase.VALIDATING ||
+                            amazonImportState.phase == AmazonImportPhase.EXTRACTING ||
+                            amazonImportState.phase == AmazonImportPhase.MATCHING
+                        val stripCompletedPlaylist = importStatus.completedPlaylist ?: amazonImportState.createdPlaylist
+                        val stripErrorMessage = importStatus.errorMessage ?: if (amazonImportState.phase == AmazonImportPhase.ERROR) amazonImportState.errorMessage else null
+
+                        if (importStatus.isImporting || importStatus.completedPlaylist != null || importStatus.errorMessage != null || showAmazonStrip) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -260,9 +350,12 @@ fun MainScreen() {
                                         .widthIn(max = 680.dp)
                                         .fillMaxWidth()
                                         .clickable {
-                                            if (importStatus.completedPlaylist != null) {
-                                                selectedPlaylist = importStatus.completedPlaylist
+                                            if (stripCompletedPlaylist != null) {
+                                                selectedPlaylist = stripCompletedPlaylist
                                                 repository?.dismissImportStatus()
+                                                repository?.amazonImportManager?.discardSession()
+                                            } else if (showAmazonStrip) {
+                                                showImportSheet = true
                                             } else if (importStatus.isImporting) {
                                                 showImportSheet = true
                                             }
@@ -282,13 +375,13 @@ fun MainScreen() {
                                             verticalAlignment = Alignment.CenterVertically,
                                             modifier = Modifier.weight(1f)
                                         ) {
-                                            if (importStatus.isImporting) {
+                                            if (stripIsImporting) {
                                                 CircularProgressIndicator(
                                                     modifier = Modifier.size(18.dp),
                                                     color = SoftWhite,
                                                     strokeWidth = 2.dp
                                                 )
-                                            } else if (importStatus.completedPlaylist != null) {
+                                            } else if (stripCompletedPlaylist != null || (showAmazonStrip && amazonImportState.phase == AmazonImportPhase.READY_PREVIEW)) {
                                                 Icon(
                                                     imageVector = Icons.Default.CheckCircle,
                                                     contentDescription = null,
@@ -316,7 +409,18 @@ fun MainScreen() {
                                                         }
                                                     }
                                                     importStatus.completedPlaylist != null -> "'${importStatus.completedPlaylist?.title}' added to Library"
-                                                    else -> "Import error: ${importStatus.errorMessage}"
+                                                    importStatus.errorMessage != null -> "Import error: ${importStatus.errorMessage}"
+                                                    amazonImportState.phase == AmazonImportPhase.MATCHING ->
+                                                        "Matching (${amazonImportState.processedCount}/${amazonImportState.totalTracks}): ${amazonImportState.playlistTitle}"
+                                                    amazonImportState.phase == AmazonImportPhase.VALIDATING || amazonImportState.phase == AmazonImportPhase.EXTRACTING ->
+                                                        "Reading Amazon Music playlist..."
+                                                    amazonImportState.phase == AmazonImportPhase.READY_PREVIEW ->
+                                                        "Preview Ready: ${amazonImportState.playlistTitle}"
+                                                    amazonImportState.phase == AmazonImportPhase.PAUSED_OR_CANCELLED ->
+                                                        "Import Paused: ${amazonImportState.playlistTitle}"
+                                                    amazonImportState.createdPlaylist != null ->
+                                                        "'${amazonImportState.createdPlaylist?.title}' added to Library"
+                                                    else -> "Import error: ${stripErrorMessage ?: "Unable to import"}"
                                                 }
                                                 Text(
                                                     text = title,
@@ -328,7 +432,13 @@ fun MainScreen() {
                                                 )
                                                 val sub = when {
                                                     importStatus.isImporting -> if (importStatus.trackTitle.isNotBlank()) importStatus.trackTitle else "Processing in background..."
-                                                    importStatus.completedPlaylist != null -> "Tap to open playlist"
+                                                    stripCompletedPlaylist != null -> "Tap to open playlist"
+                                                    showAmazonStrip && amazonImportState.phase == AmazonImportPhase.READY_PREVIEW ->
+                                                        "${amazonImportState.matchedCount} matched • Tap to review & save"
+                                                    showAmazonStrip && amazonImportState.phase == AmazonImportPhase.MATCHING ->
+                                                        amazonImportState.currentTrackTitle.ifBlank { "Tap to view live preview" }
+                                                    showAmazonStrip && amazonImportState.phase == AmazonImportPhase.PAUSED_OR_CANCELLED ->
+                                                        "Tap to resume import"
                                                     else -> "Tap to dismiss"
                                                 }
                                                 Text(
@@ -342,7 +452,12 @@ fun MainScreen() {
                                         }
 
                                         IconButton(
-                                            onClick = { repository?.dismissImportStatus() },
+                                            onClick = {
+                                                repository?.dismissImportStatus()
+                                                if (showAmazonStrip) {
+                                                    repository?.amazonImportManager?.discardSession()
+                                                }
+                                            },
                                             modifier = Modifier.size(48.dp)
                                         ) {
                                             Icon(
@@ -358,7 +473,8 @@ fun MainScreen() {
                         }
 
                         // Floating Liquid Glass Mini-Player
-                        if (currentSong != null) {
+                        val activeMiniSong = currentSong
+                        if (activeMiniSong != null) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -367,7 +483,7 @@ fun MainScreen() {
                             ) {
                                 Box(modifier = Modifier.widthIn(max = 680.dp)) {
                                     MiniPlayer(
-                                        song = currentSong!!,
+                                        song = activeMiniSong,
                                         isPlaying = isPlaying,
                                         positionFlow = playerManager?.currentPositionMs,
                                         durationFlow = playerManager?.durationMs,
@@ -452,9 +568,10 @@ fun MainScreen() {
                 }
             ) { innerPadding ->
                 val saveableStateHolder = rememberSaveableStateHolder()
+                val activeSelectedPlaylist = selectedPlaylist
                 val activeDestinationKey: Any = when {
                     showSettings -> "settings"
-                    selectedPlaylist != null -> "playlist_${selectedPlaylist!!.id}"
+                    activeSelectedPlaylist != null -> "playlist_${activeSelectedPlaylist.id}"
                     else -> currentTab
                 }
 
@@ -483,9 +600,9 @@ fun MainScreen() {
                                         onOpenAiCustomizer = { showAiCustomizer = true }
                                     )
                                 }
-                                destKey is String && destKey.startsWith("playlist_") && selectedPlaylist != null -> {
+                                destKey is String && destKey.startsWith("playlist_") && activeSelectedPlaylist != null -> {
                                     PlaylistDetailScreen(
-                                        playlist = selectedPlaylist!!,
+                                        playlist = activeSelectedPlaylist,
                                         currentSong = currentSong,
                                         isPlaying = isPlaying,
                                         onSongSelected = { song, list -> playerManager?.playSong(song, list) },
@@ -573,9 +690,10 @@ fun MainScreen() {
                 targetOffsetY = { it }
             ) + fadeOut(animationSpec = tween(160))
         ) {
-            if (currentSong != null) {
+            val fullPlayerSong = currentSong
+            if (fullPlayerSong != null) {
                 FullPlayerSheet(
-                    song = currentSong!!,
+                    song = fullPlayerSong,
                     isPlaying = isPlaying,
                     positionFlow = playerManager?.currentPositionMs,
                     durationFlow = playerManager?.durationMs,
@@ -592,15 +710,15 @@ fun MainScreen() {
                             repository?.recordSongFeedback(song, fbType)
                         }
                     },
-                    onRetryLyrics = { currentSong?.let { playerManager?.loadLyricsForSong(it) } },
+                    onRetryLyrics = { playerManager?.loadLyricsForSong(fullPlayerSong) },
                     onPlayPause = { playerManager?.togglePlayPause() },
                     onSeekTo = { playerManager?.seekTo(it) },
                     onSkipNext = { playerManager?.skipNext() },
                     onSkipPrevious = { playerManager?.skipPrevious() },
                     onToggleShuffle = { playerManager?.toggleShuffle() },
                     onToggleRepeat = { playerManager?.toggleRepeatMode() },
-                    onToggleFavorite = { handleFavoriteToggle(currentSong!!) },
-                    onDownloadClick = { handleDownloadClick(currentSong!!) },
+                    onToggleFavorite = { handleFavoriteToggle(fullPlayerSong) },
+                    onDownloadClick = { handleDownloadClick(fullPlayerSong) },
                     onSelectQuality = { playerManager?.setAudioQuality(it) },
                     onDismiss = { showFullPlayer = false },
                     onPlayQueueSong = { playerManager?.playSong(it, queue) },
@@ -634,8 +752,8 @@ fun MainScreen() {
             )
         }
 
-        if (songPendingPlaylistAdd != null && repository != null) {
-            val targetSong = songPendingPlaylistAdd!!
+        val targetSong = songPendingPlaylistAdd
+        if (targetSong != null && repository != null) {
             ModalBottomSheet(
                 onDismissRequest = { songPendingPlaylistAdd = null },
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -719,11 +837,11 @@ fun MainScreen() {
                                     contentAlignment = Alignment.Center
                                 ) {
                                     if (pl.coverUrl.isNotBlank()) {
-                                        AsyncImage(
-                                            model = pl.coverUrl,
+                                        SpringArtworkImage(
+                                            url = pl.coverUrl,
                                             contentDescription = pl.title,
-                                            modifier = Modifier.fillMaxSize(),
-                                            contentScale = ContentScale.Crop
+                                            sizeDp = 44,
+                                            modifier = Modifier.fillMaxSize()
                                         )
                                     } else {
                                         Icon(Icons.Default.MusicNote, contentDescription = null, tint = MutedGrey)
@@ -741,10 +859,11 @@ fun MainScreen() {
             }
         }
 
-        if (updateAvailable != null) {
+        val pendingUpdate = updateAvailable
+        if (pendingUpdate != null) {
             AppUpdateDialog(
-                updateInfo = updateAvailable!!,
-                onDismiss = { AppUpdateManager.dismissUpdate(context, updateAvailable?.versionCode) }
+                updateInfo = pendingUpdate,
+                onDismiss = { AppUpdateManager.dismissUpdate(context, pendingUpdate.versionCode) }
             )
         }
     }

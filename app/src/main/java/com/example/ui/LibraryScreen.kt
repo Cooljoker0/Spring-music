@@ -1,6 +1,9 @@
 package com.example.ui
 
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,13 +33,14 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Album
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Edit
@@ -45,7 +49,6 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -73,7 +76,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -82,7 +84,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.example.SpringApplication
 import com.example.data.model.Playlist
 import com.example.data.model.Song
@@ -90,12 +91,12 @@ import com.example.ui.components.EditorialSectionHeader
 import com.example.ui.components.LiquidGlassPill
 import com.example.ui.components.LiquidGlassSurface
 import com.example.ui.components.SongRowItem
+import com.example.ui.components.SpringArtworkImage
 import com.example.ui.components.bouncyClick
 import com.example.ui.theme.DarkGlassOpaque
 import com.example.ui.theme.DestructiveRose
 import com.example.ui.theme.DisplayFontFamily
 import com.example.ui.theme.Graphite
-import com.example.ui.theme.GraphiteElevated
 import com.example.ui.theme.LocalAppCustomTheme
 import com.example.ui.theme.MidnightBlack
 import com.example.ui.theme.MutedGrey
@@ -106,13 +107,12 @@ import com.example.ui.theme.WhiteHighlightSoft
 import kotlinx.coroutines.launch
 
 enum class LibrarySubView {
-    OVERVIEW, PLAYLISTS, IMPORTED, ARTISTS, ALBUMS, DOWNLOADED, RECENT
+    OVERVIEW, PLAYLISTS, ARTISTS, ALBUMS, DOWNLOADED, RECENT
 }
 
 private enum class LibraryFilterChip(val label: String, val subView: LibrarySubView) {
     ALL("All", LibrarySubView.OVERVIEW),
     PLAYLISTS("Playlists", LibrarySubView.PLAYLISTS),
-    IMPORTED("Spotify Imports", LibrarySubView.IMPORTED),
     ALBUMS("Albums", LibrarySubView.ALBUMS),
     ARTISTS("Artists", LibrarySubView.ARTISTS),
     DOWNLOADED("Downloaded", LibrarySubView.DOWNLOADED),
@@ -151,7 +151,6 @@ fun LibraryScreen(
     val downloads by repository.getDownloads().collectAsState(initial = emptyList())
     val recentlyPlayed by repository.getRecentlyPlayed().collectAsState(initial = emptyList())
     val userPlaylists by repository.getUserPlaylists().collectAsState(initial = emptyList())
-    val recommendationsState by repository.recommendationsState.collectAsState()
 
     var activeSubView by remember { mutableStateOf(LibrarySubView.OVERVIEW) }
     var searchQuery by remember { mutableStateOf("") }
@@ -168,10 +167,36 @@ fun LibraryScreen(
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
     var newPlaylistName by remember { mutableStateOf("") }
     var newPlaylistDescription by remember { mutableStateOf("") }
+    var isImportingLocal by remember { mutableStateOf(false) }
+
+    val localAudioPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            scope.launch {
+                isImportingLocal = true
+                val imported = repository.importLocalAudioFiles(uris)
+                isImportingLocal = false
+                if (imported.isNotEmpty()) {
+                    Toast.makeText(
+                        context,
+                        "Imported ${imported.size} song${if (imported.size == 1) "" else "s"} to Downloaded Music",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    activeSubView = LibrarySubView.DOWNLOADED
+                } else {
+                    Toast.makeText(
+                        context,
+                        "Could not import selected audio files",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
 
     val canEditCurrentView = activeSubView == LibrarySubView.OVERVIEW ||
-        activeSubView == LibrarySubView.PLAYLISTS ||
-        activeSubView == LibrarySubView.IMPORTED
+        activeSubView == LibrarySubView.PLAYLISTS
 
     LaunchedEffect(activeSubView) {
         if (!canEditCurrentView && isEditMode) {
@@ -199,17 +224,8 @@ fun LibraryScreen(
         )
     }
 
-    val importedPlaylists = remember(userPlaylists) {
-        userPlaylists.filter {
-            it.id.startsWith("spring_") ||
-                it.id.startsWith("spotify_") ||
-                it.subtitle.contains("Imported", ignoreCase = true)
-        }
-    }
-
-    val allKnownSongs = remember(favorites, downloads, recentlyPlayed, userPlaylists, recommendationsState.sections) {
-        (favorites + downloads + recentlyPlayed + userPlaylists.flatMap { it.songs } +
-            recommendationsState.sections.flatMap { it.songs })
+    val allKnownSongs = remember(favorites, downloads, recentlyPlayed, userPlaylists) {
+        (favorites + downloads + recentlyPlayed + userPlaylists.flatMap { it.songs })
             .distinctBy { it.id }
     }
 
@@ -319,7 +335,6 @@ fun LibraryScreen(
                             text = when (activeSubView) {
                                 LibrarySubView.OVERVIEW -> "Library"
                                 LibrarySubView.PLAYLISTS -> "Playlists"
-                                LibrarySubView.IMPORTED -> "Spotify Imports"
                                 LibrarySubView.ARTISTS -> "Artists"
                                 LibrarySubView.ALBUMS -> "Albums"
                                 LibrarySubView.DOWNLOADED -> "Downloaded"
@@ -355,6 +370,20 @@ fun LibraryScreen(
                                     modifier = Modifier.testTag("btn_library_edit")
                                 )
                             }
+                        }
+
+                        IconButton(
+                            onClick = onOpenImport,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("btn_library_import")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
+                                contentDescription = "Import Songs & Playlists",
+                                tint = SoftWhite,
+                                modifier = Modifier.size(22.dp)
+                            )
                         }
 
                         IconButton(
@@ -628,9 +657,123 @@ fun LibraryScreen(
                         }
                     }
 
-                    // All 7 Collections Index
+                    // Quick Import Actions (Spotify / Link & Local Audio Files)
+                    item(key = "lib_import_actions") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            LiquidGlassSurface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .bouncyClick(pressedScale = 0.98f) { onOpenImport() }
+                                    .testTag("btn_library_import_spotify"),
+                                shape = RoundedCornerShape(16.dp),
+                                elevation = 8.dp
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 54.dp)
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(WhiteHighlightSoft),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
+                                            contentDescription = null,
+                                            tint = SoftWhite,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column {
+                                        Text(
+                                            text = "Import Link",
+                                            color = SoftWhite,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "Spotify, Amazon & more",
+                                            color = Silver,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+
+                            LiquidGlassSurface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .bouncyClick(pressedScale = 0.98f) {
+                                        if (!isImportingLocal) {
+                                            localAudioPicker.launch(arrayOf("audio/*"))
+                                        }
+                                    }
+                                    .testTag("btn_library_import_local"),
+                                shape = RoundedCornerShape(16.dp),
+                                elevation = 8.dp
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 54.dp)
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(WhiteHighlightSoft),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.AudioFile,
+                                            contentDescription = null,
+                                            tint = SoftWhite,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column {
+                                        Text(
+                                            text = if (isImportingLocal) "Importing..." else "Import Audio",
+                                            color = SoftWhite,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "MP3, FLAC, WAV",
+                                            color = Silver,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Library Collections Index (Single Unified Playlists Folder)
                     item(key = "lib_categories") {
-                        Spacer(modifier = Modifier.height(14.dp))
+                        Spacer(modifier = Modifier.height(6.dp))
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -644,13 +787,6 @@ fun LibraryScreen(
                                 title = "Playlists",
                                 countText = "${userPlaylists.size + 1}",
                                 onClick = { activeSubView = LibrarySubView.PLAYLISTS }
-                            )
-                            LibraryRowDivider()
-                            LibraryCategoryRow(
-                                icon = Icons.Default.CloudDownload,
-                                title = "Imported Spotify Playlists",
-                                countText = "${importedPlaylists.size}",
-                                onClick = { activeSubView = LibrarySubView.IMPORTED }
                             )
                             LibraryRowDivider()
                             LibraryCategoryRow(
@@ -699,8 +835,8 @@ fun LibraryScreen(
                         item(key = "lib_empty_collections") {
                             EmptyLibraryCard(
                                 title = if (searchQuery.isNotBlank()) "No matching collections" else "No playlists or albums yet",
-                                subtitle = if (searchQuery.isNotBlank()) "Try a different keyword." else "Create a custom playlist or import one from Spotify.",
-                                actionLabel = if (searchQuery.isNotBlank()) "Clear Search" else "Import Spotify Playlist",
+                                subtitle = if (searchQuery.isNotBlank()) "Try a different keyword." else "Create a custom playlist or import from Spotify or Amazon Music.",
+                                actionLabel = if (searchQuery.isNotBlank()) "Clear Search" else "Import Playlist",
                                 onAction = {
                                     if (searchQuery.isNotBlank()) searchQuery = "" else onOpenImport()
                                 }
@@ -746,11 +882,11 @@ fun LibraryScreen(
                                             contentAlignment = Alignment.Center
                                         ) {
                                             if (item.coverUrl.isNotBlank()) {
-                                                AsyncImage(
-                                                    model = item.coverUrl,
+                                                SpringArtworkImage(
+                                                    url = item.coverUrl,
                                                     contentDescription = item.title,
-                                                    modifier = Modifier.fillMaxSize(),
-                                                    contentScale = ContentScale.Crop
+                                                    sizeDp = 160,
+                                                    modifier = Modifier.fillMaxSize()
                                                 )
                                             } else {
                                                 Icon(
@@ -864,13 +1000,62 @@ fun LibraryScreen(
                             it.title.contains(q, true) || it.artist.contains(q, true)
                         }
                     }
+                    if (activeSubView == LibrarySubView.DOWNLOADED) {
+                        item(key = "downloaded_import_header") {
+                            LiquidGlassSurface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 6.dp)
+                                    .bouncyClick {
+                                        if (!isImportingLocal) {
+                                            localAudioPicker.launch(arrayOf("audio/*"))
+                                        }
+                                    }
+                                    .testTag("btn_downloaded_import_audio"),
+                                shape = RoundedCornerShape(16.dp),
+                                elevation = 8.dp
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 52.dp)
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.AudioFile,
+                                        contentDescription = null,
+                                        tint = SoftWhite,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (isImportingLocal) "Importing Audio Files..." else "Import Local Audio Files",
+                                            color = SoftWhite,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = "Add MP3, FLAC, WAV, or M4A tracks from device",
+                                            color = Silver,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (filteredSongs.isEmpty()) {
                         item {
                             EmptyLibraryCard(
                                 title = if (activeSubView == LibrarySubView.DOWNLOADED) "No downloaded tracks" else "No listening history yet",
-                                subtitle = if (activeSubView == LibrarySubView.DOWNLOADED) "Download songs for offline playback." else "Tracks you play will appear here.",
-                                actionLabel = null,
-                                onAction = null
+                                subtitle = if (activeSubView == LibrarySubView.DOWNLOADED) "Download songs or import audio files from your device." else "Tracks you play will appear here.",
+                                actionLabel = if (activeSubView == LibrarySubView.DOWNLOADED) "Import Audio Files" else null,
+                                onAction = if (activeSubView == LibrarySubView.DOWNLOADED) {
+                                    { if (!isImportingLocal) localAudioPicker.launch(arrayOf("audio/*")) }
+                                } else null
                             )
                         }
                     } else {
@@ -904,10 +1089,9 @@ fun LibraryScreen(
                     }
                 }
 
-                LibrarySubView.PLAYLISTS, LibrarySubView.IMPORTED, LibrarySubView.ARTISTS, LibrarySubView.ALBUMS -> {
+                LibrarySubView.PLAYLISTS, LibrarySubView.ARTISTS, LibrarySubView.ALBUMS -> {
                     val baseList = when (activeSubView) {
                         LibrarySubView.PLAYLISTS -> listOf(likedPlaylist) + userPlaylists
-                        LibrarySubView.IMPORTED -> importedPlaylists
                         LibrarySubView.ARTISTS -> artistGroups
                         LibrarySubView.ALBUMS -> albumGroups
                         else -> emptyList()
@@ -918,8 +1102,8 @@ fun LibraryScreen(
                         item {
                             EmptyLibraryCard(
                                 title = "Nothing here yet",
-                                subtitle = if (activeSubView == LibrarySubView.IMPORTED) {
-                                    "Import any public Spotify playlist to listen inside Spring Music."
+                                subtitle = if (activeSubView == LibrarySubView.PLAYLISTS) {
+                                    "Create a playlist or import one from Spotify or Amazon Music into your Playlists folder."
                                 } else {
                                     "Create a playlist or explore music to populate this section."
                                 },
@@ -959,11 +1143,11 @@ fun LibraryScreen(
                                             if (item.id == "pl_liked_songs") {
                                                 Icon(Icons.Default.Favorite, contentDescription = null, tint = SoftWhite, modifier = Modifier.size(36.dp))
                                             } else if (item.coverUrl.isNotBlank()) {
-                                                AsyncImage(
-                                                    model = item.coverUrl,
+                                                SpringArtworkImage(
+                                                    url = item.coverUrl,
                                                     contentDescription = item.title,
-                                                    modifier = Modifier.fillMaxSize(),
-                                                    contentScale = ContentScale.Crop
+                                                    sizeDp = 160,
+                                                    modifier = Modifier.fillMaxSize()
                                                 )
                                             } else {
                                                 Icon(Icons.Default.MusicNote, contentDescription = null, tint = MutedGrey, modifier = Modifier.size(36.dp))
@@ -1094,9 +1278,9 @@ fun LibraryScreen(
                             .align(Alignment.Start)
                             .defaultMinSize(minHeight = 48.dp)
                     ) {
-                        Icon(Icons.Default.PlaylistAdd, contentDescription = null, tint = SoftWhite, modifier = Modifier.size(18.dp))
+                        Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null, tint = SoftWhite, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Import from Spotify or Link", color = SoftWhite, fontWeight = FontWeight.SemiBold)
+                        Text("Import from Spotify, Amazon or Link", color = SoftWhite, fontWeight = FontWeight.SemiBold)
                     }
                 }
             },
@@ -1131,8 +1315,8 @@ fun LibraryScreen(
         )
     }
 
-    if (playlistToEdit != null) {
-        val editing = playlistToEdit!!
+    val editing = playlistToEdit
+    if (editing != null) {
         AlertDialog(
             onDismissRequest = { playlistToEdit = null },
             containerColor = DarkGlassOpaque,
@@ -1205,8 +1389,8 @@ fun LibraryScreen(
         )
     }
 
-    if (playlistToDelete != null) {
-        val pl = playlistToDelete!!
+    val pl = playlistToDelete
+    if (pl != null) {
         AlertDialog(
             onDismissRequest = { playlistToDelete = null },
             containerColor = DarkGlassOpaque,
@@ -1331,11 +1515,11 @@ private fun CollectionListRow(
             if (isLiked) {
                 Icon(Icons.Default.Favorite, contentDescription = null, tint = SoftWhite, modifier = Modifier.size(22.dp))
             } else if (collection.coverUrl.isNotBlank()) {
-                AsyncImage(
-                    model = collection.coverUrl,
+                SpringArtworkImage(
+                    url = collection.coverUrl,
                     contentDescription = collection.title,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
+                    sizeDp = 54,
+                    modifier = Modifier.fillMaxSize()
                 )
             } else {
                 Icon(Icons.Default.MusicNote, contentDescription = null, tint = MutedGrey)

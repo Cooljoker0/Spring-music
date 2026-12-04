@@ -1,6 +1,9 @@
 package com.example.data.network
 
+import android.annotation.SuppressLint
 import android.util.Base64
+import androidx.annotation.VisibleForTesting
+import com.example.core.network.OptimizedNetworkStack
 import com.example.data.model.AudioQuality
 import com.example.data.model.Playlist
 import com.example.data.model.Song
@@ -12,25 +15,31 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 
 object JioSaavnDirectEngine {
-    private const val JIOSAAVN_API_BASE = "https://www.jiosaavn.com/api.php"
+    private const val DEFAULT_JIOSAAVN_API_BASE = "https://www.jiosaavn.com/api.php"
     private const val DES_SECRET_KEY = "38346591"
 
-    private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .build()
+    @Volatile
+    private var apiBaseUrlOverride: String? = null
+
+    private val apiBaseUrl: String
+        get() = apiBaseUrlOverride ?: DEFAULT_JIOSAAVN_API_BASE
+
+    @VisibleForTesting
+    fun setApiBaseUrlForTesting(url: String?) {
+        apiBaseUrlOverride = url
     }
+
+    private val httpClient: OkHttpClient
+        get() = OptimizedNetworkStack.apiClient
 
     /**
      * Decrypts the DES ECB encrypted_media_url returned by JioSaavn's internal API into direct CDN link
      */
+    @SuppressLint("GetInstance") // Required by JioSaavn upstream encrypted_media_url response format
     fun decryptMediaUrl(encryptedUrl: String?): String? {
         if (encryptedUrl.isNullOrBlank()) return null
         return try {
@@ -77,93 +86,118 @@ object JioSaavnDirectEngine {
     }
 
     /**
-     * Searches JioSaavn directly for songs
+     * Searches JioSaavn directly for songs with pagination & in-flight deduplication.
      */
-    suspend fun searchSongs(query: String, moodTag: String = "Spring Vibes", limit: Int = 25): List<Song> = withContext(Dispatchers.IO) {
-        if (query.isBlank()) return@withContext emptyList()
-        val encQuery = URLEncoder.encode(query.trim(), StandardCharsets.UTF_8.toString())
-        val url = "$JIOSAAVN_API_BASE?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=$limit&p=1&q=$encQuery"
+    suspend fun searchSongs(
+        query: String,
+        moodTag: String = "Spring Vibes",
+        limit: Int = 25,
+        page: Int = 1,
+        baseUrlOverride: String? = null
+    ): List<Song> = withContext(Dispatchers.IO) {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isBlank()) return@withContext emptyList()
+        val safePage = page.coerceAtLeast(1)
+        val safeLimit = limit.coerceIn(1, 50)
+        val effectiveBase = baseUrlOverride ?: apiBaseUrl
+        val dedupKey = "jiosaavn:songs:${cleanQuery.lowercase()}:$safePage:$safeLimit:$effectiveBase"
 
-        try {
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                .header("Accept", "application/json")
-                .build()
+        OptimizedNetworkStack.deduplicator.execute(dedupKey) {
+            val encQuery = URLEncoder.encode(cleanQuery, StandardCharsets.UTF_8.toString())
+            val url = "$effectiveBase?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=$safeLimit&p=$safePage&q=$encQuery"
 
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@withContext emptyList()
-                val bodyStr = response.body?.string() ?: return@withContext emptyList()
-                val rootJson = JSONObject(bodyStr)
-                val results = rootJson.optJSONArray("results") ?: return@withContext emptyList()
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                    .header("Accept", "application/json")
+                    .build()
 
-                val songs = mutableListOf<Song>()
-                for (i in 0 until results.length()) {
-                    val item = results.optJSONObject(i) ?: continue
-                    val song = parseSongJson(item, moodTag)
-                    if (song != null) {
-                        songs.add(song)
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@execute emptyList()
+                    val bodyStr = response.body?.string() ?: return@execute emptyList()
+                    val rootJson = JSONObject(bodyStr)
+                    val results = rootJson.optJSONArray("results") ?: return@execute emptyList()
+
+                    val songs = mutableListOf<Song>()
+                    for (i in 0 until results.length()) {
+                        val item = results.optJSONObject(i) ?: continue
+                        val song = parseSongJson(item, moodTag)
+                        if (song != null) {
+                            songs.add(song)
+                        }
                     }
+                    songs
                 }
-                songs
+            } catch (e: Exception) {
+                android.util.Log.e("JioSaavnDirect", "searchSongs error: ${e.message}")
+                emptyList()
             }
-        } catch (e: Exception) {
-            android.util.Log.e("JioSaavnDirect", "searchSongs error: ${e.message}")
-            emptyList()
         }
     }
 
     /**
-     * Searches JioSaavn directly for playlists
+     * Searches JioSaavn directly for playlists with pagination & deduplication.
      */
-    suspend fun searchPlaylists(query: String, limit: Int = 20): List<Playlist> = withContext(Dispatchers.IO) {
-        if (query.isBlank()) return@withContext emptyList()
-        val encQuery = URLEncoder.encode(query.trim(), StandardCharsets.UTF_8.toString())
-        val url = "$JIOSAAVN_API_BASE?__call=search.getPlaylistResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=$limit&p=1&q=$encQuery"
+    suspend fun searchPlaylists(
+        query: String,
+        limit: Int = 20,
+        page: Int = 1
+    ): List<Playlist> = withContext(Dispatchers.IO) {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isBlank()) return@withContext emptyList()
+        val safePage = page.coerceAtLeast(1)
+        val safeLimit = limit.coerceIn(1, 40)
+        val dedupKey = "jiosaavn:playlists:${cleanQuery.lowercase()}:$safePage:$safeLimit"
 
-        try {
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                .header("Accept", "application/json")
-                .build()
+        OptimizedNetworkStack.deduplicator.execute(dedupKey) {
+            val encQuery = URLEncoder.encode(cleanQuery, StandardCharsets.UTF_8.toString())
+            val url = "$apiBaseUrl?__call=search.getPlaylistResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=$safeLimit&p=$safePage&q=$encQuery"
 
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@withContext emptyList()
-                val bodyStr = response.body?.string() ?: return@withContext emptyList()
-                val rootJson = JSONObject(bodyStr)
-                val results = rootJson.optJSONArray("results") ?: return@withContext emptyList()
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                    .header("Accept", "application/json")
+                    .build()
 
-                val playlists = mutableListOf<Playlist>()
-                for (i in 0 until results.length()) {
-                    val item = results.optJSONObject(i) ?: continue
-                    val id = item.optString("id").ifBlank { "pl_$i" }
-                    val rawTitle = item.optString("title").ifBlank { "Playlist" }
-                    val title = decodeHtml(rawTitle)
-                    val rawDesc = item.optString("subtitle").ifBlank { item.optString("description") }
-                    val subtitle = decodeHtml(rawDesc)
-                    val rawImg = item.optString("image")
-                    val cover = formatHighResImage(rawImg)
-                    val moreInfo = item.optJSONObject("more_info")
-                    val songCount = moreInfo?.optString("song_count")?.toIntOrNull()
-                        ?: moreInfo?.optInt("song_count", 0) ?: 0
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@execute emptyList()
+                    val bodyStr = response.body?.string() ?: return@execute emptyList()
+                    val rootJson = JSONObject(bodyStr)
+                    val results = rootJson.optJSONArray("results") ?: return@execute emptyList()
 
-                    playlists.add(
-                        Playlist(
-                            id = id,
-                            title = title,
-                            description = subtitle,
-                            subtitle = if (songCount > 0) "$songCount songs" else subtitle,
-                            coverUrl = cover,
-                            songCount = songCount
+                    val playlists = mutableListOf<Playlist>()
+                    for (i in 0 until results.length()) {
+                        val item = results.optJSONObject(i) ?: continue
+                        val id = item.optString("id").ifBlank { "pl_$i" }
+                        val rawTitle = item.optString("title").ifBlank { "Playlist" }
+                        val title = decodeHtml(rawTitle)
+                        val rawDesc = item.optString("subtitle").ifBlank { item.optString("description") }
+                        val subtitle = decodeHtml(rawDesc)
+                        val rawImg = item.optString("image")
+                        val cover = formatHighResImage(rawImg)
+                        val moreInfo = item.optJSONObject("more_info")
+                        val songCount = moreInfo?.optString("song_count")?.toIntOrNull()
+                            ?: moreInfo?.optInt("song_count", 0) ?: 0
+
+                        playlists.add(
+                            Playlist(
+                                id = id,
+                                title = title,
+                                description = subtitle,
+                                subtitle = if (songCount > 0) "$songCount songs" else subtitle,
+                                coverUrl = cover,
+                                songCount = songCount
+                            )
                         )
-                    )
+                    }
+                    playlists
                 }
-                playlists
+            } catch (e: Exception) {
+                android.util.Log.e("JioSaavnDirect", "searchPlaylists error: ${e.message}")
+                emptyList()
             }
-        } catch (e: Exception) {
-            android.util.Log.e("JioSaavnDirect", "searchPlaylists error: ${e.message}")
-            emptyList()
         }
     }
 
@@ -171,49 +205,52 @@ object JioSaavnDirectEngine {
      * Gets full playlist details and all song tracks from JioSaavn directly
      */
     suspend fun getPlaylistDetails(playlistId: String): Playlist? = withContext(Dispatchers.IO) {
-        val url = "$JIOSAAVN_API_BASE?__call=playlist.getDetails&_format=json&_marker=0&api_version=4&ctx=web6dot0&listid=$playlistId"
+        val dedupKey = "jiosaavn:playlist_detail:$playlistId"
+        OptimizedNetworkStack.deduplicator.execute(dedupKey) {
+            val url = "$apiBaseUrl?__call=playlist.getDetails&_format=json&_marker=0&api_version=4&ctx=web6dot0&listid=$playlistId"
 
-        try {
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                .header("Accept", "application/json")
-                .build()
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                    .header("Accept", "application/json")
+                    .build()
 
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@withContext null
-                val bodyStr = response.body?.string() ?: return@withContext null
-                val rootJson = JSONObject(bodyStr)
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@execute null
+                    val bodyStr = response.body?.string() ?: return@execute null
+                    val rootJson = JSONObject(bodyStr)
 
-                val id = rootJson.optString("id").ifBlank { playlistId }
-                val title = decodeHtml(rootJson.optString("title").ifBlank { "Curated Playlist" })
-                val cover = formatHighResImage(rootJson.optString("image"))
+                    val id = rootJson.optString("id").ifBlank { playlistId }
+                    val title = decodeHtml(rootJson.optString("title").ifBlank { "Curated Playlist" })
+                    val cover = formatHighResImage(rootJson.optString("image"))
 
-                val songsList = mutableListOf<Song>()
-                val listArr = rootJson.optJSONArray("list")
-                if (listArr != null) {
-                    for (i in 0 until listArr.length()) {
-                        val item = listArr.optJSONObject(i) ?: continue
-                        val song = parseSongJson(item, title)
-                        if (song != null) {
-                            songsList.add(song)
+                    val songsList = mutableListOf<Song>()
+                    val listArr = rootJson.optJSONArray("list")
+                    if (listArr != null) {
+                        for (i in 0 until listArr.length()) {
+                            val item = listArr.optJSONObject(i) ?: continue
+                            val song = parseSongJson(item, title)
+                            if (song != null) {
+                                songsList.add(song)
+                            }
                         }
                     }
-                }
 
-                Playlist(
-                    id = id,
-                    title = title,
-                    description = decodeHtml(rootJson.optString("subtitle").ifBlank { "${songsList.size} songs" }),
-                    subtitle = "${songsList.size} songs",
-                    coverUrl = cover.ifBlank { songsList.firstOrNull()?.coverUrl.orEmpty() },
-                    songCount = songsList.size,
-                    songs = songsList
-                )
+                    Playlist(
+                        id = id,
+                        title = title,
+                        description = decodeHtml(rootJson.optString("subtitle").ifBlank { "${songsList.size} songs" }),
+                        subtitle = "${songsList.size} songs",
+                        coverUrl = cover.ifBlank { songsList.firstOrNull()?.coverUrl.orEmpty() },
+                        songCount = songsList.size,
+                        songs = songsList
+                    )
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("JioSaavnDirect", "getPlaylistDetails error: ${e.message}")
+                null
             }
-        } catch (e: Exception) {
-            android.util.Log.e("JioSaavnDirect", "getPlaylistDetails error: ${e.message}")
-            null
         }
     }
 
@@ -228,67 +265,67 @@ object JioSaavnDirectEngine {
         moodTag: String = "Spring Vibes",
         limit: Int = 20
     ): List<Song> = withContext(Dispatchers.IO) {
-        val collected = mutableListOf<Song>()
-        val seenIds = mutableSetOf<String>()
-        if (songId.isNotBlank()) seenIds.add(songId)
+        val dedupKey = "jiosaavn:reco:$songId:${title.lowercase()}:$limit"
+        OptimizedNetworkStack.deduplicator.execute(dedupKey) {
+            val collected = mutableListOf<Song>()
+            val seenIds = mutableSetOf<String>()
+            if (songId.isNotBlank()) seenIds.add(songId)
 
-        // 1. Native JioSaavn recommendation API (reco.getreco)
-        if (songId.isNotBlank() && !songId.startsWith("sp_") && !songId.startsWith("jb_") && !songId.startsWith("preset_")) {
-            val encPid = URLEncoder.encode(songId.trim(), StandardCharsets.UTF_8.toString())
-            val url = "$JIOSAAVN_API_BASE?__call=reco.getreco&_format=json&_marker=0&api_version=4&ctx=web6dot0&pid=$encPid"
-            try {
-                val request = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                    .header("Accept", "application/json")
-                    .build()
+            if (songId.isNotBlank() && !songId.startsWith("sp_") && !songId.startsWith("jb_") && !songId.startsWith("preset_")) {
+                val encPid = URLEncoder.encode(songId.trim(), StandardCharsets.UTF_8.toString())
+                val url = "$apiBaseUrl?__call=reco.getreco&_format=json&_marker=0&api_version=4&ctx=web6dot0&pid=$encPid"
+                try {
+                    val request = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                        .header("Accept", "application/json")
+                        .build()
 
-                httpClient.newCall(request).execute().use { response ->
-                    if (response.isSuccessful) {
-                        val bodyStr = response.body?.string()?.trim().orEmpty()
-                        val array = when {
-                            bodyStr.startsWith("[") -> JSONArray(bodyStr)
-                            bodyStr.startsWith("{") -> {
-                                val obj = JSONObject(bodyStr)
-                                obj.optJSONArray("results") ?: obj.optJSONArray("list")
+                    httpClient.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) {
+                            val bodyStr = response.body?.string()?.trim().orEmpty()
+                            val array = when {
+                                bodyStr.startsWith("[") -> JSONArray(bodyStr)
+                                bodyStr.startsWith("{") -> {
+                                    val obj = JSONObject(bodyStr)
+                                    obj.optJSONArray("results") ?: obj.optJSONArray("list")
+                                }
+                                else -> null
                             }
-                            else -> null
-                        }
-                        if (array != null) {
-                            for (i in 0 until array.length()) {
-                                val item = array.optJSONObject(i) ?: continue
-                                val song = parseSongJson(item, moodTag)
-                                if (song != null && seenIds.add(song.id)) {
-                                    collected.add(song)
+                            if (array != null) {
+                                for (i in 0 until array.length()) {
+                                    val item = array.optJSONObject(i) ?: continue
+                                    val song = parseSongJson(item, moodTag)
+                                    if (song != null && seenIds.add(song.id)) {
+                                        collected.add(song)
+                                    }
                                 }
                             }
                         }
                     }
+                } catch (e: Exception) {
+                    android.util.Log.w("JioSaavnDirect", "reco.getreco failed for $songId: ${e.message}")
                 }
-            } catch (e: Exception) {
-                android.util.Log.w("JioSaavnDirect", "reco.getreco failed for $songId: ${e.message}")
             }
-        }
 
-        // 2. If needed, query primary artist's catalog for style continuity
-        val primaryArtist = artist.split(",", "&", "feat.", "ft.").firstOrNull()?.trim().orEmpty()
-        if (collected.size < limit && primaryArtist.isNotBlank()) {
-            val artistTracks = searchSongs(primaryArtist, moodTag = moodTag, limit = 14)
-            for (s in artistTracks) {
-                if (seenIds.add(s.id)) collected.add(s)
+            val primaryArtist = artist.split(",", "&", "feat.", "ft.").firstOrNull()?.trim().orEmpty()
+            if (collected.size < limit && primaryArtist.isNotBlank()) {
+                val artistTracks = searchSongs(primaryArtist, moodTag = moodTag, limit = 14)
+                for (s in artistTracks) {
+                    if (seenIds.add(s.id)) collected.add(s)
+                }
             }
-        }
 
-        // 3. Secondary co-artist or title radio search for broader Spotify-like mix variety
-        if (collected.size < limit && (title.isNotBlank() || primaryArtist.isNotBlank())) {
-            val radioQuery = if (primaryArtist.isNotBlank()) "$primaryArtist radio hits" else "$title similar songs"
-            val extra = searchSongs(radioQuery, moodTag = moodTag, limit = 12)
-            for (s in extra) {
-                if (seenIds.add(s.id)) collected.add(s)
+            if (collected.size < limit && (title.isNotBlank() || primaryArtist.isNotBlank())) {
+                val radioQuery = if (primaryArtist.isNotBlank()) "$primaryArtist radio hits" else "$title similar songs"
+                val extra = searchSongs(radioQuery, moodTag = moodTag, limit = 12)
+                for (s in extra) {
+                    if (seenIds.add(s.id)) collected.add(s)
+                }
             }
-        }
 
-        collected.take(limit)
+            collected.take(limit)
+        }
     }
 
     private fun parseSongJson(item: JSONObject, moodTag: String): Song? {
@@ -349,6 +386,11 @@ object JioSaavnDirectEngine {
             bestAudioUrl = JukeboxClient.buildStreamUrl(title, artist)
         }
 
+        // Parse track language
+        val language = decodeHtml(
+            item.optString("language").ifBlank { moreInfo.optString("language") }
+        ).lowercase()
+
         return Song(
             id = id,
             title = title,
@@ -359,7 +401,8 @@ object JioSaavnDirectEngine {
             durationMs = durationMs,
             mood = moodTag,
             sourceEngine = if (decrypted.isNullOrBlank()) "jukebox" else "jiosaavn",
-            qualityList = qualityList
+            qualityList = qualityList,
+            language = language
         )
     }
 

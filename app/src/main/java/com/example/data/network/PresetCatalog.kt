@@ -1,6 +1,5 @@
 package com.example.data.network
 
-import com.example.data.model.AudioQuality
 import com.example.data.model.MoodCategory
 import com.example.data.model.Playlist
 import com.example.data.model.Song

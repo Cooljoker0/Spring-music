@@ -2,8 +2,11 @@ package com.example.data.model
 
 import android.net.Uri
 import android.os.Bundle
+import androidx.core.net.toUri
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.session.MediaConstants
 import java.io.File
 
 data class Song(
@@ -21,11 +24,20 @@ data class Song(
     val qualityList: List<AudioQuality> = emptyList(),
     val isFavorite: Boolean = false,
     val isDownloaded: Boolean = false,
-    val localFilePath: String? = null
+    val localFilePath: String? = null,
+    val language: String = ""
 ) {
     val isJukeboxEngine: Boolean
         get() = sourceEngine.equals("jukebox", ignoreCase = true) ||
             audioUrl.contains("/v1/stream", ignoreCase = true)
+
+    val hasLocalPlayableFile: Boolean
+        get() {
+            val local = localFilePath?.trim().orEmpty()
+            if (local.isBlank()) return false
+            val file = File(local.removePrefix("file://"))
+            return file.exists() && file.length() > 0L
+        }
 
     val effectivePlayableUri: String
         get() {
@@ -39,13 +51,14 @@ data class Song(
             return audioUrl
         }
 
+    @androidx.annotation.OptIn(UnstableApi::class)
     fun toMediaItem(groupTitle: String? = null): MediaItem {
         val uriString = if (effectivePlayableUri.isNotBlank()) {
             effectivePlayableUri
         } else {
             com.example.data.network.JukeboxClient.buildStreamUrl(title, artist, spotifyId)
         }
-        val playableUri = Uri.parse(uriString)
+        val playableUri = uriString.toUri()
 
         val extras = Bundle().apply {
             putString(EXTRA_AUDIO_URL, uriString)
@@ -53,12 +66,15 @@ data class Song(
             putLong(EXTRA_DURATION_MS, durationMs)
             putString(EXTRA_SOURCE_ENGINE, sourceEngine)
             putString(EXTRA_MOOD, mood)
-            if (isDownloaded && !localFilePath.isNullOrBlank()) {
+            if (language.isNotBlank()) {
+                putString(EXTRA_LANGUAGE, language)
+            }
+            if (isDownloaded && hasLocalPlayableFile) {
                 // MediaDescriptionCompat.EXTRA_DOWNLOAD_STATUS / STATUS_DOWNLOADED = 2L
                 putLong("android.media.extra.DOWNLOAD_STATUS", 2L)
             }
             if (!groupTitle.isNullOrBlank()) {
-                putString("android.media.browse.CONTENT_STYLE_GROUP_TITLE_HINT", groupTitle)
+                putString(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_GROUP_TITLE, groupTitle)
             }
         }
 
@@ -67,7 +83,7 @@ data class Song(
             .setArtist(artist)
             .setSubtitle(artist)
             .setAlbumTitle(album)
-            .setArtworkUri(if (coverUrl.isNotBlank()) Uri.parse(coverUrl) else null)
+            .setArtworkUri(if (coverUrl.isNotBlank()) coverUrl.toUri() else null)
             .setDescription(mood)
             .setIsBrowsable(false)
             .setIsPlayable(true)
@@ -93,6 +109,7 @@ data class Song(
         const val EXTRA_DURATION_MS = "spring_extra_duration_ms"
         const val EXTRA_SOURCE_ENGINE = "spring_extra_source_engine"
         const val EXTRA_MOOD = "spring_extra_mood"
+        const val EXTRA_LANGUAGE = "spring_extra_language"
 
         fun fromMediaItem(mediaItem: MediaItem): Song? {
             val meta = mediaItem.mediaMetadata
@@ -117,7 +134,8 @@ data class Song(
                 audioUrl = audioUri,
                 durationMs = extras?.getLong(EXTRA_DURATION_MS, 0L) ?: 0L,
                 mood = extras?.getString(EXTRA_MOOD).orEmpty().ifBlank { "Spring" },
-                sourceEngine = extras?.getString(EXTRA_SOURCE_ENGINE).orEmpty().ifBlank { "jiosaavn" }
+                sourceEngine = extras?.getString(EXTRA_SOURCE_ENGINE).orEmpty().ifBlank { "jiosaavn" },
+                language = extras?.getString(EXTRA_LANGUAGE).orEmpty()
             )
         }
     }

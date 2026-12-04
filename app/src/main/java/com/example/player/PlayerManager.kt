@@ -4,19 +4,23 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.example.SpringApplication
-import com.example.data.model.AudioQuality
+import com.example.core.network.AdaptiveNetworkManager
+import com.example.core.network.OptimizedNetworkStack
+import com.example.core.perf.DataSaverPreferences
+import com.example.core.perf.PerformanceMonitor
 import com.example.data.model.Song
 import com.example.data.model.SongLyrics
 import com.example.data.network.JukeboxClient
 import com.example.data.network.LyricsService
 import com.example.service.SpringMediaLibraryService
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -114,6 +118,8 @@ class PlayerManager(private val context: Context) {
     private var lastActiveSong: Song? = null
     private var lastStartedTrackId: String? = null
     private var streamBaseOffsetMs: Long = 0L
+    private var transientRecoverySongId: String? = null
+    private var transientRecoveryAttempts: Int = 0
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(playing: Boolean) {
@@ -123,6 +129,17 @@ class PlayerManager(private val context: Context) {
             } else {
                 progressJob?.cancel()
             }
+            SpringMediaLibraryService.instance?.persistPlaybackResumptionSnapshot()
+        }
+
+        override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+            _isShuffle.value = shuffleModeEnabled
+            SpringMediaLibraryService.instance?.refreshCustomLayout()
+        }
+
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            _repeatMode.value = repeatMode
+            SpringMediaLibraryService.instance?.refreshCustomLayout()
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -133,6 +150,8 @@ class PlayerManager(private val context: Context) {
             }
             if (playbackState == Player.STATE_READY && active?.isPlaying == true) {
                 consecutiveErrors = 0
+                transientRecoveryAttempts = 0
+                PerformanceMonitor.markAudioFirstFrameReady(active.currentMediaItem?.mediaId)
                 if (active.playbackParameters.speed != 1.0f || active.playbackParameters.pitch != 1.0f) {
                     active.playbackParameters = PlaybackParameters(1.0f, 1.0f)
                 }
@@ -296,7 +315,7 @@ class PlayerManager(private val context: Context) {
      *   - No: Jukebox (alexwohlbruck/jukebox) -> Try streaming
      *   - If both fail: Skip to next track
      */
-    fun handlePlaybackError(sourcePlayer: Player? = null, error: androidx.media3.common.PlaybackException? = null) {
+    fun handlePlaybackError(sourcePlayer: Player? = null, error: PlaybackException? = null) {
         val now = System.currentTimeMillis()
         val playerInstance = sourcePlayer ?: getActivePlayer()
         val currentMediaId = playerInstance?.currentMediaItem?.mediaId
@@ -307,6 +326,8 @@ class PlayerManager(private val context: Context) {
         }
 
         val failedSong = songToHandle
+        val savedPosMs = (streamBaseOffsetMs + (playerInstance?.currentPosition ?: _currentPositionMs.value))
+            .coerceAtLeast(0L)
         val errorKey = "${failedSong?.id}_${failedSong?.sourceEngine}"
 
         // Prevent duplicate concurrent handling on rapid callbacks
@@ -317,12 +338,59 @@ class PlayerManager(private val context: Context) {
         lastHandledErrorTimestamp = now
         lastHandledSongId = errorKey
 
-        // Step 1A: If JioSaavn failed on 320kbps, try a verified lower CDN bitrate (160kbps / 96kbps) first before switching to Jukebox live transcoding
+        val isRecoverableIoError = error?.errorCode in setOf(
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+            PlaybackException.ERROR_CODE_TIMEOUT
+        )
+
+        // Step 0: Preserve position & retry transient network dropouts with exponential backoff before downgrading or skipping
+        if (failedSong != null && isRecoverableIoError && failedSong.localFilePath.isNullOrBlank()) {
+            if (transientRecoverySongId != failedSong.id) {
+                transientRecoverySongId = failedSong.id
+                transientRecoveryAttempts = 0
+            }
+            if (transientRecoveryAttempts < 2 && AdaptiveNetworkManager.currentStatus.isConnected) {
+                val attempt = transientRecoveryAttempts
+                transientRecoveryAttempts++
+                PerformanceMonitor.recordPlaybackRecovery()
+                playJob?.cancel()
+                playJob = scope.launch {
+                    OptimizedNetworkStack.awaitExponentialBackoff(attempt)
+                    val active = getActivePlayer() ?: playerInstance ?: return@launch
+                    val resumeSong = if (failedSong.isJukeboxEngine) {
+                        streamBaseOffsetMs = savedPosMs
+                        JukeboxClient.createJukeboxFallbackSong(failedSong, startMs = savedPosMs, context = context)
+                    } else {
+                        failedSong
+                    }
+                    val updatedQueue = _queue.value.map { if (it.id == failedSong.id) resumeSong else it }
+                    val targetIdx = updatedQueue.indexOfFirst { it.id == resumeSong.id }.coerceAtLeast(0)
+                    val seekTarget = if (resumeSong.isJukeboxEngine) 0L else savedPosMs
+                    try {
+                        attachListenerIfNeeded(active)
+                        active.playbackParameters = PlaybackParameters(1.0f, 1.0f)
+                        active.setMediaItems(updatedQueue.map { it.toMediaItem() }, targetIdx, seekTarget)
+                        active.prepare()
+                        active.play()
+                        _isPlaying.value = true
+                        startProgressTracking()
+                    } catch (_: Exception) {
+                        handleAutoSkipOnError(active)
+                    }
+                }
+                return
+            }
+        }
+
+        // Step 1A: If JioSaavn failed on higher bitrate, try a verified lower CDN bitrate (160kbps / 96kbps) preserving playback position
         if (failedSong != null && !failedSong.isJukeboxEngine && failedSong.localFilePath.isNullOrBlank()) {
             val nextCdnFallback = failedSong.qualityList.firstOrNull {
                 it.url.isNotBlank() && it.url != failedSong.audioUrl
             }
             if (nextCdnFallback != null) {
+                PerformanceMonitor.recordPlaybackRecovery()
                 val retrySong = failedSong.copy(
                     audioUrl = nextCdnFallback.url,
                     qualityList = failedSong.qualityList.filter { it.url != failedSong.audioUrl }
@@ -341,13 +409,13 @@ class PlayerManager(private val context: Context) {
                     if (active != null) {
                         try {
                             active.playbackParameters = PlaybackParameters(1.0f, 1.0f)
-                            active.setMediaItems(mediaItems, targetIndex, 0L)
+                            active.setMediaItems(mediaItems, targetIndex, savedPosMs)
                             active.prepare()
                             active.play()
                             _isPlaying.value = true
                             startProgressTracking()
                         } catch (_: Exception) {
-                            handleAutoSkipOnError(active, null)
+                            handleAutoSkipOnError(active)
                         }
                     }
                 }
@@ -356,10 +424,15 @@ class PlayerManager(private val context: Context) {
 
             android.util.Log.w(
                 "PlayerManager",
-                "Primary stream 404/failed for \"${failedSong.title}\". Switching to Jukebox streaming fallback..."
+                "Primary stream failed for \"${failedSong.title}\". Switching to Jukebox streaming fallback at ${savedPosMs}ms..."
             )
-
-            val jukeboxSong = JukeboxClient.createJukeboxFallbackSong(failedSong, context = context)
+            PerformanceMonitor.recordPlaybackRecovery()
+            streamBaseOffsetMs = savedPosMs
+            val jukeboxSong = JukeboxClient.createJukeboxFallbackSong(
+                failedSong,
+                startMs = savedPosMs,
+                context = context
+            )
             _currentSong.value = jukeboxSong
             val currentQ = _queue.value
             val updatedQueue = if (currentQ.any { it.id == failedSong.id }) {
@@ -390,7 +463,7 @@ class PlayerManager(private val context: Context) {
                         startProgressTracking()
                     } catch (e: Exception) {
                         android.util.Log.e("PlayerManager", "Failed to switch stream to Jukebox: ${e.message}", e)
-                        handleAutoSkipOnError(active, null)
+                        handleAutoSkipOnError(active)
                     }
                 }
             }
@@ -399,10 +472,10 @@ class PlayerManager(private val context: Context) {
 
         // Step 2: Both JioSaavn and Jukebox failed or already on Jukebox: skip to next song smoothly!
         android.util.Log.w("PlayerManager", "Song unavailable on both engines: \"${failedSong?.title}\". Skipping to next song...")
-        handleAutoSkipOnError(playerInstance, error)
+        handleAutoSkipOnError(playerInstance)
     }
 
-    fun handleAutoSkipOnError(sourcePlayer: Player? = null, error: androidx.media3.common.PlaybackException? = null) {
+    fun handleAutoSkipOnError(sourcePlayer: Player? = null) {
         val now = System.currentTimeMillis()
         if (now - lastErrorTimestamp < 800L) {
             return
@@ -479,7 +552,13 @@ class PlayerManager(private val context: Context) {
 
     private fun applyPreferredQuality(song: Song): Song {
         if (!song.localFilePath.isNullOrBlank() || song.qualityList.isEmpty()) return song
-        val targetBitrate = _audioQuality.value.replace("kbps", "", ignoreCase = true).trim()
+        val net = AdaptiveNetworkManager.currentStatus
+        val effectiveQuality = DataSaverPreferences.current.effectiveStreamingBitrate(
+            userPreference = _audioQuality.value,
+            networkTier = net.tier,
+            isMetered = net.isMetered
+        )
+        val targetBitrate = effectiveQuality.replace("kbps", "", ignoreCase = true).trim()
         val matched = song.qualityList.find {
             it.label.contains(targetBitrate, ignoreCase = true) && it.url.isNotBlank()
         }
@@ -492,6 +571,9 @@ class PlayerManager(private val context: Context) {
 
     fun playSong(song: Song, newQueue: List<Song> = listOf(song), radioLabel: String? = null) {
         val baseQueue = if (newQueue.contains(song)) newQueue else listOf(song) + newQueue
+        PerformanceMonitor.markAudioPlayRequested(song.id)
+        transientRecoverySongId = song.id
+        transientRecoveryAttempts = 0
 
         // Update UI state immediately with clicked track and reset progress/offset cleanly
         streamBaseOffsetMs = 0L
@@ -591,7 +673,7 @@ class PlayerManager(private val context: Context) {
 
     fun setAutoplayEnabled(enabled: Boolean) {
         _autoplayEnabled.value = enabled
-        audioPrefs.edit().putBoolean("autoplay_enabled", enabled).apply()
+        audioPrefs.edit { putBoolean("autoplay_enabled", enabled) }
         if (enabled) {
             _currentSong.value?.let { prefetchAutoplayIfNearEnd(it) }
         }
@@ -599,6 +681,8 @@ class PlayerManager(private val context: Context) {
 
     private fun prefetchAutoplayIfNearEnd(currentTrack: Song) {
         if (!_autoplayEnabled.value || _repeatMode.value != Player.REPEAT_MODE_OFF) return
+        val net = AdaptiveNetworkManager.currentStatus
+        if (!DataSaverPreferences.current.shouldPreloadAudio(net.tier, net.isMetered)) return
         val q = _queue.value
         val idx = q.indexOfFirst { it.id == currentTrack.id }
         if (idx >= 0 && idx >= q.size - 2) {
@@ -772,6 +856,7 @@ class PlayerManager(private val context: Context) {
         val next = !_isShuffle.value
         _isShuffle.value = next
         getActivePlayer()?.shuffleModeEnabled = next
+        SpringMediaLibraryService.instance?.refreshCustomLayout()
     }
 
     fun toggleRepeatMode() {
@@ -782,6 +867,12 @@ class PlayerManager(private val context: Context) {
         }
         _repeatMode.value = next
         getActivePlayer()?.repeatMode = next
+        SpringMediaLibraryService.instance?.refreshCustomLayout()
+    }
+
+    fun syncModesFromService(shuffleEnabled: Boolean, repeatMode: Int) {
+        _isShuffle.value = shuffleEnabled
+        _repeatMode.value = repeatMode
     }
 
     private fun prepareSongForPlayback(song: Song): Song {
@@ -918,7 +1009,7 @@ class PlayerManager(private val context: Context) {
 
     fun setAudioQuality(quality: String) {
         _audioQuality.value = quality
-        audioPrefs.edit().putString("streaming_quality", quality).apply()
+        audioPrefs.edit { putString("streaming_quality", quality) }
         val current = _currentSong.value ?: return
         val matchingQuality = current.qualityList.find {
             it.label.contains(quality.replace("kbps", ""), ignoreCase = true)
@@ -946,27 +1037,27 @@ class PlayerManager(private val context: Context) {
 
     fun setDownloadQuality(quality: String) {
         _downloadQuality.value = quality
-        audioPrefs.edit().putString("download_quality", quality).apply()
+        audioPrefs.edit { putString("download_quality", quality) }
     }
 
     fun setEqualizerEnabled(enabled: Boolean) {
         _equalizerEnabled.value = enabled
-        audioPrefs.edit().putBoolean("equalizer_enabled", enabled).apply()
+        audioPrefs.edit { putBoolean("equalizer_enabled", enabled) }
     }
 
     fun setGaplessPlayback(enabled: Boolean) {
         _gaplessPlayback.value = enabled
-        audioPrefs.edit().putBoolean("gapless_playback", enabled).apply()
+        audioPrefs.edit { putBoolean("gapless_playback", enabled) }
     }
 
     fun setCrossfadeEnabled(enabled: Boolean) {
         _crossfadeEnabled.value = enabled
-        audioPrefs.edit().putBoolean("crossfade_enabled", enabled).apply()
+        audioPrefs.edit { putBoolean("crossfade_enabled", enabled) }
     }
 
     fun setAutomateVolume(enabled: Boolean) {
         _automateVolume.value = enabled
-        audioPrefs.edit().putBoolean("automate_volume", enabled).apply()
+        audioPrefs.edit { putBoolean("automate_volume", enabled) }
     }
 
     fun setPlaybackVolume(fraction: Float) {

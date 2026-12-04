@@ -1,6 +1,7 @@
 package com.example.data.network
 
 import android.util.Log
+import com.example.core.network.OptimizedNetworkStack
 import com.example.data.model.LyricLine
 import com.example.data.model.Song
 import com.example.data.model.SongLyrics
@@ -13,20 +14,14 @@ import org.json.JSONObject
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
 object LyricsService {
     private const val TAG = "LyricsService"
     private const val LRCLIB_BASE = "https://lrclib.net/api"
 
-    private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .build()
-    }
+    private val httpClient: OkHttpClient
+        get() = OptimizedNetworkStack.apiClient
 
     // In-memory cache to make re-opening songs instant
     private val lyricsCache = ConcurrentHashMap<String, SongLyrics>()
@@ -35,24 +30,23 @@ object LyricsService {
         val cacheKey = song.id.ifBlank { "${song.title}_${song.artist}" }
         lyricsCache[cacheKey]?.let { return@withContext it }
 
-        // Clean queries to maximize match rates
-        val cleanTitle = cleanTitle(song.title)
-        val cleanArtist = cleanArtist(song.artist)
-        val durationSec = if (song.durationMs > 0) (song.durationMs / 1000L).toInt() else null
+        OptimizedNetworkStack.deduplicator.execute("lyrics:$cacheKey") {
+            lyricsCache[cacheKey]?.let { return@execute it }
 
-        // 1. Try exact match via /api/get
-        var result = fetchExact(cleanTitle, cleanArtist, durationSec, song.id)
+            val cleanTitle = cleanTitle(song.title)
+            val cleanArtist = cleanArtist(song.artist)
+            val durationSec = if (song.durationMs > 0) (song.durationMs / 1000L).toInt() else null
 
-        // 2. Fallback to /api/search if exact returned null
-        if (result == null || (!result.hasSynced && result.plainLyrics.isNullOrBlank() && !result.isInstrumental)) {
-            result = fetchSearch(cleanTitle, cleanArtist, song.id)
+            var result = fetchExact(cleanTitle, cleanArtist, durationSec, song.id)
+            if (result == null || (!result.hasSynced && result.plainLyrics.isNullOrBlank() && !result.isInstrumental)) {
+                result = fetchSearch(cleanTitle, cleanArtist, song.id)
+            }
+
+            if (result != null) {
+                lyricsCache[cacheKey] = result
+            }
+            result
         }
-
-        if (result != null) {
-            lyricsCache[cacheKey] = result
-        }
-
-        result
     }
 
     private fun fetchExact(title: String, artist: String, durationSec: Int?, songId: String): SongLyrics? {

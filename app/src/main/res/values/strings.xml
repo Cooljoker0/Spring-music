@@ -1,3 +1,12 @@
 <resources>
     <string name="app_name">Spring Music</string>
+    <string name="auto_action_like">Like</string>
+    <string name="auto_action_unlike">Unlike</string>
+    <string name="auto_action_radio">Start Radio</string>
+    <string name="auto_action_shuffle_on">Shuffle On</string>
+    <string name="auto_action_shuffle_off">Shuffle Off</string>
+    <string name="auto_action_repeat_off">Repeat Off</string>
+    <string name="auto_action_repeat_all">Repeat All</string>
+    <string name="auto_action_repeat_one">Repeat One</string>
+    <string name="auto_error_offline_unplayable">You are offline. Play a downloaded song in Library.</string>
 </resources>

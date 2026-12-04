@@ -13,26 +13,38 @@ import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import com.example.core.network.AdaptiveNetworkManager
+import com.example.core.network.OptimizedNetworkStack
+import com.example.core.perf.PerformanceMonitor
 import com.example.data.model.Song
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.Locale
 
 @OptIn(UnstableApi::class)
 object MediaCacheManager {
-    private const val MAX_CACHE_SIZE_BYTES = 262144000L // 250 MB
+    private const val MAX_CACHE_SIZE_BYTES = 262_144_000L // 250 MB temporary audio stream cache
     private const val CACHE_DIR_NAME = "spring_media_cache_v3"
     private var simpleCache: SimpleCache? = null
     private var smartDataSourceFactory: DataSource.Factory? = null
 
+    private val upstreamTelemetryListener = object : TransferListener {
+        override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+        override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+        override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+            if (isNetwork && bytesTransferred > 0) {
+                PerformanceMonitor.recordAudioBytes(bytesTransferred.toLong())
+            }
+        }
+        override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+    }
+
     @Synchronized
     fun getSimpleCache(context: Context): SimpleCache {
         if (simpleCache == null) {
-            // Purge legacy cache directories once if present so no corrupted partial chunks remain
             listOf("spring_media_cache", "spring_media_cache_v2").forEach { oldName ->
                 val legacyDir = File(context.cacheDir, oldName)
                 if (legacyDir.exists()) {
@@ -45,7 +57,7 @@ object MediaCacheManager {
             simpleCache = SimpleCache(
                 cacheDir,
                 LeastRecentlyUsedCacheEvictor(MAX_CACHE_SIZE_BYTES),
-                StandaloneDatabaseProvider(context)
+                StandaloneDatabaseProvider(context.applicationContext)
             )
         }
         return simpleCache!!
@@ -63,9 +75,10 @@ object MediaCacheManager {
             val httpDataSourceFactory: DataSource.Factory = DefaultHttpDataSource.Factory()
                 .setUserAgent("SpringMusic/9.5 (Linux; Android) ExoPlayerLib/1.5.1")
                 .setDefaultRequestProperties(defaultHeaders)
-                .setConnectTimeoutMs(15000)
-                .setReadTimeoutMs(30000)
+                .setConnectTimeoutMs(20_000)
+                .setReadTimeoutMs(35_000)
                 .setAllowCrossProtocolRedirects(true)
+                .setTransferListener(upstreamTelemetryListener)
 
             val upstreamFactory = DefaultDataSource.Factory(context.applicationContext, httpDataSourceFactory)
 
@@ -86,6 +99,20 @@ object MediaCacheManager {
             }
         }
         return smartDataSourceFactory!!
+    }
+
+    /**
+     * Checks honestly whether a song has playable local audio either as a downloaded file
+     * or cached segments in ExoPlayer's SimpleCache.
+     */
+    fun isSongPlayableOffline(context: Context, song: Song): Boolean {
+        if (song.hasLocalPlayableFile) return true
+        val url = song.audioUrl.trim()
+        if (url.isBlank() || url.contains("/v1/stream", ignoreCase = true)) return false
+        return runCatching {
+            val cache = getSimpleCache(context)
+            cache.getCachedBytes(url, 0L, 64_000L) > 0L
+        }.getOrDefault(false)
     }
 
     private class LiveBypassDataSource(
@@ -140,7 +167,11 @@ object MediaCacheManager {
     }
 
     suspend fun downloadSongDirectly(context: Context, song: Song): String? = withContext(Dispatchers.IO) {
+        if (!AdaptiveNetworkManager.currentStatus.isConnected) {
+            return@withContext null
+        }
         try {
+            OptimizedNetworkStack.init(context)
             val downloadsDir = File(context.filesDir, "downloads").apply {
                 if (!exists()) mkdirs()
             }
@@ -151,19 +182,28 @@ object MediaCacheManager {
                 return@withContext targetFile.absolutePath
             }
 
-            val connection = (URL(song.audioUrl).openConnection() as HttpURLConnection).apply {
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36")
-                setRequestProperty("Accept", "*/*")
-                connectTimeout = 20000
-                readTimeout = 30000
-                instanceFollowRedirects = true
-            }
+            val req = Request.Builder()
+                .url(song.audioUrl)
+                .header("User-Agent", "SpringMusic/9.5 (Android)")
+                .header("Accept", "*/*")
+                .build()
 
-
-            connection.inputStream.use { input ->
-                FileOutputStream(targetFile).use { output ->
-                    input.copyTo(output)
+            OptimizedNetworkStack.streamClient.newCall(req).execute().use { response ->
+                if (!response.isSuccessful) return@withContext null
+                val body = response.body ?: return@withContext null
+                var totalRead = 0L
+                body.byteStream().use { input ->
+                    FileOutputStream(targetFile).use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        var bytes = input.read(buffer)
+                        while (bytes != -1) {
+                            output.write(buffer, 0, bytes)
+                            totalRead += bytes
+                            bytes = input.read(buffer)
+                        }
+                    }
                 }
+                PerformanceMonitor.recordAudioBytes(totalRead)
             }
 
             if (targetFile.exists() && targetFile.length() > 0) {
@@ -171,7 +211,7 @@ object MediaCacheManager {
             } else {
                 null
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             null
         }
     }
@@ -181,7 +221,7 @@ object MediaCacheManager {
         try {
             val file = File(filePath)
             if (file.exists()) file.delete() else true
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false
         }
     }

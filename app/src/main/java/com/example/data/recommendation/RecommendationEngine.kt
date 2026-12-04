@@ -1,6 +1,7 @@
 package com.example.data.recommendation
 
 import android.content.Context
+import androidx.core.content.edit
 import com.example.data.local.CachedRecommendationEntity
 import com.example.data.local.PlaylistDao
 import com.example.data.local.RecommendationDao
@@ -10,6 +11,10 @@ import com.example.data.local.SongPlayHistoryEntity
 import com.example.data.local.UserTasteProfileEntity
 import com.example.data.model.Playlist
 import com.example.data.model.Song
+import com.example.core.network.AdaptiveNetworkManager
+import com.example.core.network.NetworkTier
+import com.example.core.perf.DataSaverPreferences
+import com.example.core.perf.MusicLanguagePreferences
 import com.example.data.network.JioSaavnDirectEngine
 import com.example.data.network.PresetCatalog
 import kotlinx.coroutines.CoroutineScope
@@ -74,6 +79,7 @@ data class RecommendationSection(
 data class RecommendationSectionsState(
     val isLoading: Boolean = true,
     val isPersonalized: Boolean = true,
+    val languageSignature: String = "all",
     val madeForYouMixes: List<MadeForYouMix> = emptyList(),
     val sections: List<RecommendationSection> = emptyList(),
     val discoverWeekly: List<Song> = emptyList(),
@@ -143,18 +149,37 @@ class RecommendationEngine(
     suspend fun initialize() = withContext(Dispatchers.IO) {
         loadBlacklists()
         val hasFreshCache = loadCachedRecommendations()
-        if (!hasFreshCache) {
-            refreshAllRecommendations(force = true)
+        val net = AdaptiveNetworkManager.currentStatus
+        val ds = DataSaverPreferences.current
+        if (!hasFreshCache && net.isConnected && net.tier != NetworkTier.OFFLINE &&
+            !(ds.restrictMobileDataUsage && net.isMetered && _recommendationsState.value.sections.isNotEmpty())
+        ) {
+            refreshAllRecommendations(force = false)
         }
     }
 
     fun setPersonalizationEnabled(enabled: Boolean) {
         _isPersonalizationEnabled.value = enabled
-        prefs.edit().putBoolean(PREF_PERSONALIZATION, enabled).apply()
+        prefs.edit { putBoolean(PREF_PERSONALIZATION, enabled) }
         engineScope.launch {
             refreshAllRecommendations(force = true)
         }
     }
+
+    fun onLanguagesChanged() {
+        engineScope.launch {
+            _recommendationsState.value = RecommendationSectionsState(
+                isLoading = true,
+                isPersonalized = _isPersonalizationEnabled.value,
+                languageSignature = MusicLanguagePreferences.selectionSignature()
+            )
+            loadCachedRecommendations()
+            refreshAllRecommendations(force = true)
+        }
+    }
+
+    private fun mixesCacheKey(): String = "${CACHE_KEY_MIXES}_${MusicLanguagePreferences.selectionSignature()}"
+    private fun sectionsCacheKey(): String = "${CACHE_KEY_SECTIONS}_${MusicLanguagePreferences.selectionSignature()}"
 
     private suspend fun loadBlacklists() {
         val excludedSongs = recommendationDao.getExcludedSongIds()
@@ -390,16 +415,34 @@ class RecommendationEngine(
     suspend fun buildTrackRadio(seedSong: Song, limit: Int = 24): List<Song> = withContext(Dispatchers.IO) {
         loadBlacklists()
         val taste = buildTasteContext()
+        val selectedLangs = MusicLanguagePreferences.current
         val rawCandidates = JioSaavnDirectEngine.getSongRecommendations(
             songId = seedSong.id,
             title = seedSong.title,
             artist = seedSong.artist,
             moodTag = seedSong.mood,
             limit = 32
+        ).toMutableList()
+
+        if (selectedLangs.isNotEmpty()) {
+            val langFiltered = MusicLanguagePreferences.filterSongs(
+                rawCandidates.filter { it.id != seedSong.id && filterSong(it) },
+                selected = selectedLangs,
+                allowUnknownFallback = false
+            )
+            if (langFiltered.size < 8) {
+                for (q in MusicLanguagePreferences.buildRecommendedFallbackQueries(selectedLangs).take(2)) {
+                    val extra = runCatching { JioSaavnDirectEngine.searchSongs(q, limit = 12) }.getOrDefault(emptyList())
+                    rawCandidates.addAll(extra)
+                }
+            }
+        }
+
+        val filtered = MusicLanguagePreferences.filterSongs(
+            rawCandidates.filter { it.id != seedSong.id && filterSong(it) }.distinctBy { it.id },
+            selected = selectedLangs,
+            allowUnknownFallback = true
         )
-        val filtered = rawCandidates
-            .filter { it.id != seedSong.id && filterSong(it) }
-            .distinctBy { it.id }
         val ranked = rankAndInterleave(
             candidates = filtered,
             taste = taste,
@@ -422,6 +465,7 @@ class RecommendationEngine(
     ): List<Song> = withContext(Dispatchers.IO) {
         loadBlacklists()
         val taste = buildTasteContext()
+        val selectedLangs = MusicLanguagePreferences.current
         val pool = mutableListOf<Song>()
         val seen = excludeIds.toMutableSet().apply { add(seedSong.id) }
 
@@ -446,8 +490,20 @@ class RecommendationEngine(
             }
         }
 
+        if (selectedLangs.isNotEmpty() &&
+            MusicLanguagePreferences.filterSongs(pool, selectedLangs, allowUnknownFallback = false).size < limit
+        ) {
+            for (q in MusicLanguagePreferences.buildRecommendedFallbackQueries(selectedLangs).take(2)) {
+                val langExtra = runCatching { JioSaavnDirectEngine.searchSongs(q, limit = 12) }.getOrDefault(emptyList())
+                for (s in langExtra) {
+                    if (filterSong(s) && seen.add(s.id)) pool.add(s)
+                }
+            }
+        }
+
+        val langFiltered = MusicLanguagePreferences.filterSongs(pool, selectedLangs, allowUnknownFallback = true)
         rankAndInterleave(
-            candidates = pool,
+            candidates = langFiltered,
             taste = taste,
             preferFamiliar = false,
             seedArtistOverride = extractPrimaryArtist(seedSong.artist)
@@ -459,13 +515,29 @@ class RecommendationEngine(
      */
     suspend fun fetchSimilarSongs(song: Song): List<Song> = withContext(Dispatchers.IO) {
         val taste = buildTasteContext()
-        val candidates = JioSaavnDirectEngine.getSongRecommendations(
+        val selectedLangs = MusicLanguagePreferences.current
+        val rawCandidates = JioSaavnDirectEngine.getSongRecommendations(
             songId = song.id,
             title = song.title,
             artist = song.artist,
             moodTag = song.mood,
-            limit = 18
-        ).filter { it.id != song.id && filterSong(it) }
+            limit = 22
+        ).filter { it.id != song.id && filterSong(it) }.toMutableList()
+
+        if (selectedLangs.isNotEmpty() &&
+            MusicLanguagePreferences.filterSongs(rawCandidates, selectedLangs, allowUnknownFallback = false).size < 6
+        ) {
+            for (q in MusicLanguagePreferences.buildRecommendedFallbackQueries(selectedLangs).take(1)) {
+                val extra = runCatching { JioSaavnDirectEngine.searchSongs(q, limit = 12) }.getOrDefault(emptyList())
+                rawCandidates.addAll(extra.filter { it.id != song.id && filterSong(it) })
+            }
+        }
+
+        val candidates = MusicLanguagePreferences.filterSongs(
+            rawCandidates.distinctBy { it.id },
+            selectedLangs,
+            allowUnknownFallback = true
+        )
 
         val ranked = rankAndInterleave(
             candidates = candidates,
@@ -479,47 +551,93 @@ class RecommendationEngine(
     }
 
     /**
-     * Builds all Spotify-style Made For You Daily Mixes and home recommendation carousels.
+     * Builds all Spotify-style Made For You Daily Mixes and home recommendation carousels,
+     * adapting concurrency & query budget to the current network tier and Data Saver policy.
      */
     suspend fun refreshAllRecommendations(force: Boolean = false) = withContext(Dispatchers.IO) {
+        val netStatus = AdaptiveNetworkManager.currentStatus
+        val ds = DataSaverPreferences.current
         val currentState = _recommendationsState.value
-        if (!force &&
-            currentState.sections.isNotEmpty() &&
-            currentState.madeForYouMixes.isNotEmpty() &&
-            currentState.isPersonalized == _isPersonalizationEnabled.value &&
-            (System.currentTimeMillis() - currentState.lastUpdated) < CACHE_TTL_MS
-        ) {
+
+        if (!netStatus.isConnected || netStatus.tier == NetworkTier.OFFLINE) {
+            if (currentState.sections.isEmpty() && currentState.madeForYouMixes.isEmpty()) {
+                loadCachedRecommendations()
+            }
+            _recommendationsState.value = _recommendationsState.value.copy(isLoading = false)
             return@withContext
         }
 
-        _recommendationsState.value = currentState.copy(isLoading = true, errorMessage = null)
+        val activeLangSig = MusicLanguagePreferences.selectionSignature()
+        val hasExisting = currentState.languageSignature == activeLangSig &&
+            (currentState.sections.isNotEmpty() || currentState.madeForYouMixes.isNotEmpty())
+        val isSaverActive = ds.dataSaverEnabled || ds.reduceBackgroundSync || netStatus.tier == NetworkTier.SLOW
+        val effectiveTtl = if (isSaverActive) 12L * 60L * 60L * 1000L else CACHE_TTL_MS
+
+        if (!force &&
+            hasExisting &&
+            currentState.isPersonalized == _isPersonalizationEnabled.value &&
+            (System.currentTimeMillis() - currentState.lastUpdated) < effectiveTtl
+        ) {
+            _recommendationsState.value = currentState.copy(isLoading = false)
+            return@withContext
+        }
+
+        if (!force && hasExisting && ds.restrictMobileDataUsage && netStatus.isMetered) {
+            _recommendationsState.value = currentState.copy(isLoading = false)
+            return@withContext
+        }
+
+        _recommendationsState.value = currentState.copy(
+            isLoading = !hasExisting,
+            languageSignature = activeLangSig,
+            errorMessage = null
+        )
 
         try {
             loadBlacklists()
             val taste = buildTasteContext()
+            val lightweightMode = ds.dataSaverEnabled || netStatus.tier == NetworkTier.SLOW
 
-            val (mixes, sections) = coroutineScope {
-                val mixesDeferred = async { buildMadeForYouMixes(taste) }
-                val onRepeatDeferred = async { buildOnRepeatSection(taste) }
-                val becauseArtistDeferred = async { buildBecauseYouListenToSection(taste) }
-                val recForYouDeferred = async { buildRecommendedForYou(taste) }
-                val becauseLikedDeferred = async { buildBecauseYouLikedSection(taste) }
-                val discoverWeeklyDeferred = async { buildDiscoverWeeklySection(taste) }
-                val trendingDeferred = async { buildTrendingSection(taste) }
-                val hiddenGemsDeferred = async { buildHiddenGemsSection(taste) }
+            val (mixes, sections) = if (lightweightMode) {
+                // Weak-network / Data Saver mode: sequential, minimal API budget to stay snappy on 2G/3G
+                val recSec = buildRecommendedForYou(taste)
+                val trendSec = buildTrendingSection(taste)
+                val onRepeatSec = buildOnRepeatSection(taste)
+                val firstMix = MadeForYouMix(
+                    id = "daily_mix_1",
+                    mixNumber = 1,
+                    badgeLabel = "DAILY MIX 1",
+                    title = "Daily Mix 1",
+                    subtitle = recSec.songs.take(3).joinToString(", ") { extractPrimaryArtist(it.artist) }.ifBlank { "Personalized mix" },
+                    accentColorHex = 0xFFF4F5F7,
+                    collageUrls = recSec.songs.mapNotNull { it.coverUrl.takeIf { u -> u.isNotBlank() } }.distinct().take(4),
+                    songs = recSec.songs.take(16)
+                )
+                listOf(firstMix) to listOfNotNull(onRepeatSec, recSec, trendSec).filter { it.songs.isNotEmpty() }
+            } else {
+                coroutineScope {
+                    val mixesDeferred = async { buildMadeForYouMixes(taste) }
+                    val onRepeatDeferred = async { buildOnRepeatSection(taste) }
+                    val becauseArtistDeferred = async { buildBecauseYouListenToSection(taste) }
+                    val recForYouDeferred = async { buildRecommendedForYou(taste) }
+                    val becauseLikedDeferred = async { buildBecauseYouLikedSection(taste) }
+                    val discoverWeeklyDeferred = async { buildDiscoverWeeklySection(taste) }
+                    val trendingDeferred = async { buildTrendingSection(taste) }
+                    val hiddenGemsDeferred = async { buildHiddenGemsSection(taste) }
 
-                val builtMixes = mixesDeferred.await()
-                val builtSections = listOfNotNull(
-                    onRepeatDeferred.await(),
-                    becauseArtistDeferred.await(),
-                    recForYouDeferred.await(),
-                    becauseLikedDeferred.await(),
-                    discoverWeeklyDeferred.await(),
-                    trendingDeferred.await(),
-                    hiddenGemsDeferred.await()
-                ).filter { it.songs.isNotEmpty() }
+                    val builtMixes = mixesDeferred.await()
+                    val builtSections = listOfNotNull(
+                        onRepeatDeferred.await(),
+                        becauseArtistDeferred.await(),
+                        recForYouDeferred.await(),
+                        becauseLikedDeferred.await(),
+                        discoverWeeklyDeferred.await(),
+                        trendingDeferred.await(),
+                        hiddenGemsDeferred.await()
+                    ).filter { it.songs.isNotEmpty() }
 
-                builtMixes to builtSections
+                    builtMixes to builtSections
+                }
             }
 
             if (mixes.isNotEmpty() || sections.isNotEmpty()) {
@@ -533,6 +651,7 @@ class RecommendationEngine(
             _recommendationsState.value = RecommendationSectionsState(
                 isLoading = false,
                 isPersonalized = _isPersonalizationEnabled.value,
+                languageSignature = MusicLanguagePreferences.selectionSignature(),
                 madeForYouMixes = mixes,
                 sections = sections,
                 discoverWeekly = discoverSongs,
@@ -801,15 +920,24 @@ class RecommendationEngine(
             )
         }
 
-        val artists = taste.topArtistsRanked
+        val artists = if (MusicLanguagePreferences.current.isEmpty()) {
+            taste.topArtistsRanked
+        } else {
+            taste.seedSongs
+                .filter { MusicLanguagePreferences.matchesSong(it, allowUnknown = false) }
+                .map { extractPrimaryArtist(it.artist) }
+                .filter { it.isNotBlank() }
+                .distinct()
+        }
         val moods = taste.topMoodsRanked
+        val selectedLangs = MusicLanguagePreferences.current
 
         val daySeed = Calendar.getInstance().get(Calendar.DAY_OF_YEAR)
         val mix1Deferred = async {
             createDailyMix(
                 mixNum = 1,
                 anchorArtists = artists.sliceSafe(0, 2),
-                fallbackQueries = listOf("Today's Top Hits", "Global Viral Pop"),
+                fallbackQueries = MusicLanguagePreferences.buildDailyMixFallbackQueries(1, daySeed, selectedLangs),
                 moodHint = moods.getOrNull(0),
                 accentHex = mixColors[0]
             )
@@ -818,7 +946,7 @@ class RecommendationEngine(
             createDailyMix(
                 mixNum = 2,
                 anchorArtists = artists.sliceSafe(2, 4),
-                fallbackQueries = if (daySeed % 2 == 0) listOf("Indie Acoustic Chill", "Prateek Kuhad") else listOf("Lo-Fi Chill Beats", "Acoustic Soul"),
+                fallbackQueries = MusicLanguagePreferences.buildDailyMixFallbackQueries(2, daySeed, selectedLangs),
                 moodHint = moods.getOrNull(1),
                 accentHex = mixColors[1]
             )
@@ -827,7 +955,7 @@ class RecommendationEngine(
             createDailyMix(
                 mixNum = 3,
                 anchorArtists = artists.sliceSafe(4, 6),
-                fallbackQueries = listOf("Hip Hop Workout Energy", "R&B Midnight Grooves"),
+                fallbackQueries = MusicLanguagePreferences.buildDailyMixFallbackQueries(3, daySeed, selectedLangs),
                 moodHint = moods.getOrNull(2) ?: "Energy",
                 accentHex = mixColors[2]
             )
@@ -904,8 +1032,13 @@ class RecommendationEngine(
 
     private suspend fun buildBecauseYouListenToSection(taste: TasteContext): RecommendationSection? {
         if (!taste.isPersonalized || taste.topArtistsRanked.isEmpty()) return null
-        val topArtist = taste.topArtistsRanked.first()
-        val seedSong = taste.seedSongs.firstOrNull { it.artist.contains(topArtist, ignoreCase = true) }
+        val selectedLangs = MusicLanguagePreferences.current
+        val langMatchedSeed = taste.seedSongs.firstOrNull {
+            MusicLanguagePreferences.matchesSong(it, selectedLangs, allowUnknown = false)
+        }
+        val topArtist = langMatchedSeed?.let { extractPrimaryArtist(it.artist) }
+            ?: if (selectedLangs.isEmpty()) taste.topArtistsRanked.first() else return null
+        val seedSong = langMatchedSeed ?: taste.seedSongs.firstOrNull { it.artist.contains(topArtist, ignoreCase = true) }
 
         val pool = mutableListOf<Song>()
         val seen = mutableSetOf<String>()
@@ -930,9 +1063,11 @@ class RecommendationEngine(
             if (filterSong(s) && seen.add(s.id)) pool.add(s)
         }
 
-        if (pool.isEmpty()) return null
+        val langPool = MusicLanguagePreferences.filterSongs(pool, selectedLangs, allowUnknownFallback = false)
+            .ifEmpty { if (selectedLangs.isEmpty()) pool else emptyList() }
+        if (langPool.isEmpty()) return null
         val ranked = rankAndInterleave(
-            candidates = pool,
+            candidates = langPool,
             taste = taste,
             preferFamiliar = false,
             seedArtistOverride = topArtist
@@ -952,9 +1087,11 @@ class RecommendationEngine(
 
     private suspend fun buildBecauseYouLikedSection(taste: TasteContext): RecommendationSection? {
         if (!taste.isPersonalized) return null
-        val seed = taste.favoriteSongs.firstOrNull()
-            ?: taste.playlistSongs.firstOrNull()
-            ?: taste.recentPlays.firstOrNull()?.let {
+        val selectedLangs = MusicLanguagePreferences.current
+        val seed = (taste.favoriteSongs + taste.playlistSongs).firstOrNull {
+            MusicLanguagePreferences.matchesSong(it, selectedLangs, allowUnknown = selectedLangs.isEmpty())
+        } ?: (if (selectedLangs.isEmpty()) {
+            taste.recentPlays.firstOrNull()?.let {
                 Song(
                     id = it.songId,
                     title = it.title,
@@ -965,7 +1102,8 @@ class RecommendationEngine(
                     durationMs = it.durationMs,
                     mood = it.mood
                 )
-            } ?: return null
+            }
+        } else null) ?: return null
 
         val recs = JioSaavnDirectEngine.getSongRecommendations(
             songId = seed.id,
@@ -975,9 +1113,11 @@ class RecommendationEngine(
             limit = 18
         ).filter { it.id != seed.id && filterSong(it) }
 
-        if (recs.isEmpty()) return null
+        val langRecs = MusicLanguagePreferences.filterSongs(recs, selectedLangs, allowUnknownFallback = false)
+            .ifEmpty { if (selectedLangs.isEmpty()) recs else emptyList() }
+        if (langRecs.isEmpty()) return null
         val ranked = rankAndInterleave(
-            candidates = recs,
+            candidates = langRecs,
             taste = taste,
             preferFamiliar = false,
             seedArtistOverride = extractPrimaryArtist(seed.artist)
@@ -997,9 +1137,15 @@ class RecommendationEngine(
     private suspend fun buildRecommendedForYou(taste: TasteContext): RecommendationSection {
         val pool = mutableListOf<Song>()
         val seen = mutableSetOf<String>()
+        val selectedLangs = MusicLanguagePreferences.current
 
-        // Multi-seed track-to-track discovery from user's top seeds
-        for (seed in taste.seedSongs.take(3)) {
+        // Multi-seed track-to-track discovery from user's top seeds matching preferred languages
+        val matchingSeeds = if (selectedLangs.isEmpty()) {
+            taste.seedSongs
+        } else {
+            taste.seedSongs.filter { MusicLanguagePreferences.matchesSong(it, selectedLangs, allowUnknown = false) }
+        }
+        for (seed in matchingSeeds.take(3)) {
             val recs = runCatching {
                 JioSaavnDirectEngine.getSongRecommendations(
                     songId = seed.id,
@@ -1014,23 +1160,34 @@ class RecommendationEngine(
             }
         }
 
-        // Top artists & moods
-        for (artist in taste.topArtistsRanked.take(3)) {
-            val songs = runCatching { JioSaavnDirectEngine.searchSongs(artist, limit = 8) }.getOrDefault(emptyList())
-            for (s in songs) {
-                if (filterSong(s) && seen.add(s.id)) pool.add(s)
+        // Top artists & moods (only when all languages selected or seeded from matched songs)
+        if (selectedLangs.isEmpty()) {
+            for (artist in taste.topArtistsRanked.take(3)) {
+                val songs = runCatching { JioSaavnDirectEngine.searchSongs(artist, limit = 8) }.getOrDefault(emptyList())
+                for (s in songs) {
+                    if (filterSong(s) && seen.add(s.id)) pool.add(s)
+                }
             }
-        }
-        for (mood in taste.topMoodsRanked.take(2)) {
-            val songs = runCatching { JioSaavnDirectEngine.searchSongs("$mood hits", moodTag = mood, limit = 8) }.getOrDefault(emptyList())
-            for (s in songs) {
-                if (filterSong(s) && seen.add(s.id)) pool.add(s)
+            for (mood in taste.topMoodsRanked.take(2)) {
+                val songs = runCatching { JioSaavnDirectEngine.searchSongs("$mood hits", moodTag = mood, limit = 8) }.getOrDefault(emptyList())
+                for (s in songs) {
+                    if (filterSong(s) && seen.add(s.id)) pool.add(s)
+                }
+            }
+        } else {
+            for (opt in MusicLanguagePreferences.selectedOptions(selectedLangs).take(2)) {
+                val mood = taste.topMoodsRanked.firstOrNull()
+                val query = if (!mood.isNullOrBlank()) "${opt.displayName} $mood hits" else opt.discoverQuery
+                val songs = runCatching { JioSaavnDirectEngine.searchSongs(query, moodTag = opt.displayName, limit = 10) }.getOrDefault(emptyList())
+                for (s in songs) {
+                    if (filterSong(s) && seen.add(s.id)) pool.add(s)
+                }
             }
         }
 
-        // Balanced global + regional cold-start if pool is small
+        // Balanced language-aware picks when pool is small
         if (pool.size < 12) {
-            for (q in listOf("Today's Top Hits", "Global Top 50", "Top Trending Hits")) {
+            for (q in MusicLanguagePreferences.buildRecommendedFallbackQueries(selectedLangs)) {
                 val songs = runCatching { JioSaavnDirectEngine.searchSongs(q, limit = 10) }.getOrDefault(emptyList())
                 for (s in songs) {
                     if (filterSong(s) && seen.add(s.id)) pool.add(s)
@@ -1038,16 +1195,18 @@ class RecommendationEngine(
             }
         }
 
+        val langPool = MusicLanguagePreferences.filterSongs(pool, selectedLangs, allowUnknownFallback = true)
         val ranked = rankAndInterleave(
-            candidates = pool,
+            candidates = langPool,
             taste = taste,
             preferFamiliar = true
         ).take(18)
 
+        val langSummary = MusicLanguagePreferences.formatSelectionSummary(selectedLangs)
         return RecommendationSection(
             categoryKey = "recommended_for_you",
-            title = if (taste.isPersonalized && taste.seedSongs.isNotEmpty()) "Recommended for you" else "Picked for you",
-            subtitle = "Hybrid blend tuned to your sonic fingerprint",
+            title = if (taste.isPersonalized && matchingSeeds.isNotEmpty()) "Recommended for you" else "Picked for you",
+            subtitle = if (selectedLangs.isEmpty()) "Hybrid blend tuned to your sonic fingerprint" else "Curated for $langSummary",
             songs = ranked,
             canRefresh = true,
             badgeText = "FOR YOU",
@@ -1058,9 +1217,15 @@ class RecommendationEngine(
     private suspend fun buildDiscoverWeeklyPool(taste: TasteContext): List<Song> {
         val pool = mutableListOf<Song>()
         val seen = mutableSetOf<String>()
+        val selectedLangs = MusicLanguagePreferences.current
 
+        val matchingSeeds = if (selectedLangs.isEmpty()) {
+            taste.seedSongs
+        } else {
+            taste.seedSongs.filter { MusicLanguagePreferences.matchesSong(it, selectedLangs, allowUnknown = false) }
+        }
         // Seed recommendations excluding already-played & liked tracks
-        for (seed in taste.seedSongs.shuffled().take(2)) {
+        for (seed in matchingSeeds.shuffled().take(2)) {
             val recs = runCatching {
                 JioSaavnDirectEngine.getSongRecommendations(
                     songId = seed.id,
@@ -1081,17 +1246,15 @@ class RecommendationEngine(
             }
         }
 
-        val discoverQueries = mutableListOf(
-            "Fresh Finds Indie",
-            "New Music Friday Global",
-            "Emerging Artists Chill"
-        )
-        taste.topMoodsRanked.take(2).forEach { mood ->
-            discoverQueries.add("$mood new releases")
+        val discoverQueries = MusicLanguagePreferences.buildDiscoverQueries(selectedLangs).toMutableList()
+        if (selectedLangs.isEmpty()) {
+            taste.topMoodsRanked.take(2).forEach { mood ->
+                discoverQueries.add("$mood new releases")
+            }
         }
 
         for (q in discoverQueries) {
-            val songs = runCatching { JioSaavnDirectEngine.searchSongs(q, limit = 8) }.getOrDefault(emptyList())
+            val songs = runCatching { JioSaavnDirectEngine.searchSongs(q, limit = 10) }.getOrDefault(emptyList())
             for (s in songs) {
                 if (!taste.playedSongIds.contains(s.id) &&
                     !taste.favoriteSongIds.contains(s.id) &&
@@ -1103,8 +1266,9 @@ class RecommendationEngine(
             }
         }
 
+        val langPool = MusicLanguagePreferences.filterSongs(pool, selectedLangs, allowUnknownFallback = true)
         return rankAndInterleave(
-            candidates = pool,
+            candidates = langPool,
             taste = taste,
             preferFamiliar = false
         ).take(20)
@@ -1112,10 +1276,15 @@ class RecommendationEngine(
 
     private suspend fun buildDiscoverWeeklySection(taste: TasteContext): RecommendationSection {
         val songs = buildDiscoverWeeklyPool(taste)
+        val selectedLangs = MusicLanguagePreferences.current
         return RecommendationSection(
             categoryKey = "discover_weekly",
             title = "Discover Weekly",
-            subtitle = "Fresh unplayed tracks curated for your taste",
+            subtitle = if (selectedLangs.isEmpty()) {
+                "Fresh unplayed tracks curated for your taste"
+            } else {
+                "Fresh ${MusicLanguagePreferences.formatSelectionSummary(selectedLangs)} finds for you"
+            },
             songs = songs,
             canRefresh = true,
             badgeText = "WEEKLY MIXTAPE",
@@ -1126,17 +1295,23 @@ class RecommendationEngine(
     private suspend fun buildTrendingSection(taste: TasteContext): RecommendationSection {
         val pool = mutableListOf<Song>()
         val seen = mutableSetOf<String>()
-        for (q in listOf("Viral Hits Worldwide", "Top Trending Charts")) {
+        val selectedLangs = MusicLanguagePreferences.current
+        for (q in MusicLanguagePreferences.buildTrendingQueries(selectedLangs)) {
             val songs = runCatching { JioSaavnDirectEngine.searchSongs(q, limit = 12) }.getOrDefault(emptyList())
             for (s in songs) {
                 if (filterSong(s) && seen.add(s.id)) pool.add(s)
             }
         }
-        val ranked = rankAndInterleave(pool, taste, preferFamiliar = false).take(16)
+        val langPool = MusicLanguagePreferences.filterSongs(pool, selectedLangs, allowUnknownFallback = true)
+        val ranked = rankAndInterleave(langPool, taste, preferFamiliar = false).take(16)
         return RecommendationSection(
             categoryKey = "trending",
             title = "Trending Now",
-            subtitle = "Charts and viral hits climbing right now",
+            subtitle = if (selectedLangs.isEmpty()) {
+                "Charts and viral hits climbing right now"
+            } else {
+                "Top ${MusicLanguagePreferences.formatSelectionSummary(selectedLangs)} hits climbing now"
+            },
             songs = ranked,
             sectionGroup = "discover"
         )
@@ -1145,18 +1320,24 @@ class RecommendationEngine(
     private suspend fun buildHiddenGemsSection(taste: TasteContext): RecommendationSection {
         val pool = mutableListOf<Song>()
         val seen = mutableSetOf<String>()
-        val queries = listOf("Late Night Acoustic Soul", "Indie Dream Pop Chill", "Midnight Lofi Grooves")
+        val selectedLangs = MusicLanguagePreferences.current
+        val queries = MusicLanguagePreferences.buildHiddenGemQueries(selectedLangs)
         for (q in queries) {
-            val songs = runCatching { JioSaavnDirectEngine.searchSongs(q, limit = 7) }.getOrDefault(emptyList())
+            val songs = runCatching { JioSaavnDirectEngine.searchSongs(q, limit = 9) }.getOrDefault(emptyList())
             for (s in songs) {
                 if (filterSong(s) && seen.add(s.id)) pool.add(s)
             }
         }
-        val ranked = rankAndInterleave(pool, taste, preferFamiliar = false).take(15)
+        val langPool = MusicLanguagePreferences.filterSongs(pool, selectedLangs, allowUnknownFallback = true)
+        val ranked = rankAndInterleave(langPool, taste, preferFamiliar = false).take(15)
         return RecommendationSection(
             categoryKey = "hidden_gems",
             title = "Hidden Gems",
-            subtitle = "Deep indie, acoustic & midnight cuts",
+            subtitle = if (selectedLangs.isEmpty()) {
+                "Deep indie, acoustic & midnight cuts"
+            } else {
+                "Acoustic & midnight ${MusicLanguagePreferences.formatSelectionSummary(selectedLangs)} cuts"
+            },
             songs = ranked,
             sectionGroup = "discover"
         )
@@ -1212,6 +1393,14 @@ class RecommendationEngine(
                 if (!isPlayed && !isFav) score += 10f
             }
 
+            // Language preference boost
+            val selectedLangs = MusicLanguagePreferences.current
+            if (selectedLangs.isNotEmpty() &&
+                MusicLanguagePreferences.matchesSong(song, selectedLangs, allowUnknown = false)
+            ) {
+                score += 28f
+            }
+
             // Skip suppression
             if (taste.recentlySkippedIds.contains(song.id)) {
                 score -= 35f
@@ -1253,6 +1442,9 @@ class RecommendationEngine(
             val lowerArtist = song.artist.lowercase()
             if (_blockedArtists.any { lowerArtist.contains(it) }) return false
         }
+        if (!MusicLanguagePreferences.matchesSong(song, allowUnknown = true)) {
+            return false
+        }
         return song.title.isNotBlank() && song.artist.isNotBlank()
     }
 
@@ -1261,8 +1453,11 @@ class RecommendationEngine(
      * Returns true if fresh (< CACHE_TTL_MS) cache matching current personalization preference was loaded.
      */
     private suspend fun loadCachedRecommendations(): Boolean = withContext(Dispatchers.IO) {
-        val cachedMixesEntity = recommendationDao.getCachedRecommendations(CACHE_KEY_MIXES)
-        val cachedSectionsEntity = recommendationDao.getCachedRecommendations(CACHE_KEY_SECTIONS)
+        val activeLangSig = MusicLanguagePreferences.selectionSignature()
+        val cachedMixesEntity = recommendationDao.getCachedRecommendations(mixesCacheKey())
+            ?: if (activeLangSig == "all") recommendationDao.getCachedRecommendations(CACHE_KEY_MIXES) else null
+        val cachedSectionsEntity = recommendationDao.getCachedRecommendations(sectionsCacheKey())
+            ?: if (activeLangSig == "all") recommendationDao.getCachedRecommendations(CACHE_KEY_SECTIONS) else null
 
         var mixes = cachedMixesEntity?.let { parseMixesJson(it.songsJson) }
             ?.map { mix -> mix.copy(songs = mix.songs.filter { filterSong(it) }) }
@@ -1328,6 +1523,7 @@ class RecommendationEngine(
             _recommendationsState.value = RecommendationSectionsState(
                 isLoading = false,
                 isPersonalized = _isPersonalizationEnabled.value,
+                languageSignature = activeLangSig,
                 madeForYouMixes = mixes,
                 sections = sections,
                 discoverWeekly = discoverSection,
@@ -1347,7 +1543,7 @@ class RecommendationEngine(
         if (mixes.isNotEmpty()) {
             recommendationDao.saveCachedRecommendations(
                 CachedRecommendationEntity(
-                    categoryKey = CACHE_KEY_MIXES,
+                    categoryKey = mixesCacheKey(),
                     songsJson = serializeMixesJson(mixes),
                     updatedAt = now
                 )
@@ -1356,7 +1552,7 @@ class RecommendationEngine(
         if (sections.isNotEmpty()) {
             recommendationDao.saveCachedRecommendations(
                 CachedRecommendationEntity(
-                    categoryKey = CACHE_KEY_SECTIONS,
+                    categoryKey = sectionsCacheKey(),
                     songsJson = serializeSectionsJson(sections),
                     updatedAt = now
                 )
@@ -1402,6 +1598,7 @@ class RecommendationEngine(
                     put("sourceEngine", s.sourceEngine)
                     put("isFavorite", s.isFavorite)
                     put("isDownloaded", s.isDownloaded)
+                    if (s.language.isNotBlank()) put("language", s.language)
                 }
             )
         }
@@ -1425,7 +1622,8 @@ class RecommendationEngine(
                     mood = obj.optString("mood", "Spring"),
                     sourceEngine = obj.optString("sourceEngine", "jiosaavn"),
                     isFavorite = obj.optBoolean("isFavorite", false),
-                    isDownloaded = obj.optBoolean("isDownloaded", false)
+                    isDownloaded = obj.optBoolean("isDownloaded", false),
+                    language = obj.optString("language", "")
                 )
             )
         }

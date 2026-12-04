@@ -17,7 +17,8 @@ data class SavedSongEntity(
     val isFavorite: Boolean = false,
     val isDownloaded: Boolean = false,
     val localFilePath: String? = null,
-    val lastPlayedTimestamp: Long? = null
+    val lastPlayedTimestamp: Long? = null,
+    val language: String = ""
 ) {
     fun toSong(): Song = Song(
         id = id,
@@ -30,7 +31,8 @@ data class SavedSongEntity(
         mood = mood,
         isFavorite = isFavorite,
         isDownloaded = isDownloaded,
-        localFilePath = localFilePath
+        localFilePath = localFilePath,
+        language = language
     )
 
     companion object {
@@ -52,7 +54,8 @@ data class SavedSongEntity(
             isFavorite = isFavorite,
             isDownloaded = isDownloaded,
             localFilePath = localFilePath,
-            lastPlayedTimestamp = lastPlayedTimestamp
+            lastPlayedTimestamp = lastPlayedTimestamp,
+            language = song.language
         )
     }
 }

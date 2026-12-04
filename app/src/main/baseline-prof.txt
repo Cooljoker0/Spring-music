@@ -1,0 +1,23 @@
+# Spring Music ART Baseline Profile
+# Pre-compiles cold startup, Home Feed, Coil Image Pipeline, OkHttp/Room, and Media3 ExoPlayer hot paths.
+HSPLcom/example/SpringApplication;->onCreate()V
+HSPLcom/example/SpringApplication;->newImageLoader()Lcoil/ImageLoader;
+HSPLcom/example/MainActivity;->onCreate(Landroid/os/Bundle;)V
+HSPLcom/example/MainActivity;->onResume()V
+HSPLcom/example/core/perf/PerformanceMonitor;->**(**)
+HSPLcom/example/core/perf/DataSaverPreferences;->**(**)
+HSPLcom/example/core/perf/ArtworkUrlOptimizer;->**(**)
+HSPLcom/example/core/network/AdaptiveNetworkManager;->**(**)
+HSPLcom/example/core/network/OptimizedNetworkStack;->**(**)
+HSPLcom/example/data/local/SpringDatabase**->**(**)
+HSPLcom/example/data/repository/MusicRepository**->**(**)
+HSPLcom/example/data/recommendation/RecommendationEngine**->**(**)
+HSPLcom/example/data/network/JioSaavnDirectEngine**->**(**)
+HSPLcom/example/player/PlayerManager**->**(**)
+HSPLcom/example/service/SpringMediaLibraryService**->**(**)
+HSPLcom/example/ui/MainScreenKt;->**(**)
+HSPLcom/example/ui/HomeScreenKt;->**(**)
+HSPLcom/example/ui/components/CommonComponentsKt;->**(**)
+HSPLandroidx/media3/exoplayer/**->**(**)
+HSPLcoil/**->**(**)
+HSPLokhttp3/**->**(**)

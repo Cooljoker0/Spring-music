@@ -213,10 +213,11 @@ fun AppUpdateDialog(
                                 color = Silver,
                                 fontSize = 12.sp
                             )
-                            if (speedText != null) {
+                            val activeSpeedText = speedText
+                            if (activeSpeedText != null) {
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = speedText!!,
+                                    text = activeSpeedText,
                                     color = SoftWhite,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold
@@ -230,11 +231,12 @@ fun AppUpdateDialog(
                             )
                         }
 
-                        if (!statusMessage.isNullOrBlank()) {
+                        val activeStatus = statusMessage
+                        if (!activeStatus.isNullOrBlank()) {
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = statusMessage!!,
-                                color = if (statusMessage!!.startsWith("Error")) DestructiveRose else Silver,
+                                text = activeStatus,
+                                color = if (activeStatus.startsWith("Error")) DestructiveRose else Silver,
                                 fontSize = 11.sp
                             )
                         }
@@ -264,10 +266,11 @@ fun AppUpdateDialog(
                         }
                     }
                 } else {
-                    if (!statusMessage.isNullOrBlank()) {
-                        val isError = statusMessage!!.contains("Error", ignoreCase = true) ||
-                            statusMessage!!.contains("404") ||
-                            statusMessage!!.contains("failed", ignoreCase = true)
+                    val activeStatus = statusMessage
+                    if (!activeStatus.isNullOrBlank()) {
+                        val isError = activeStatus.contains("Error", ignoreCase = true) ||
+                            activeStatus.contains("404") ||
+                            activeStatus.contains("failed", ignoreCase = true)
 
                         if (isError) {
                             Card(
@@ -280,7 +283,7 @@ fun AppUpdateDialog(
                             ) {
                                 Column(modifier = Modifier.padding(12.dp)) {
                                     Text(
-                                        text = statusMessage!!,
+                                        text = activeStatus,
                                         color = DestructiveRose,
                                         fontSize = 12.sp,
                                         lineHeight = 17.sp,
@@ -290,7 +293,7 @@ fun AppUpdateDialog(
                             }
                         } else {
                             Text(
-                                text = statusMessage!!,
+                                text = activeStatus,
                                 color = SoftWhite,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
@@ -299,7 +302,8 @@ fun AppUpdateDialog(
                         }
                     }
 
-                    val isDownloadedReady = downloadedApk != null && downloadedApk!!.exists()
+                    val apkFile = downloadedApk
+                    val isDownloadedReady = apkFile != null && apkFile.exists()
 
                     Button(
                         onClick = { AppUpdateManager.downloadAndInstall(context, updateInfo) },

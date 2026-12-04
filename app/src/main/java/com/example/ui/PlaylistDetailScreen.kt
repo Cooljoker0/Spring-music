@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.content.Intent
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -32,6 +33,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
@@ -70,7 +72,6 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -79,7 +80,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.example.SpringApplication
 import com.example.data.model.Playlist
 import com.example.data.model.Song
@@ -87,6 +87,7 @@ import com.example.data.network.PresetCatalog
 import com.example.ui.components.LiquidGlassPill
 import com.example.ui.components.LiquidGlassSurface
 import com.example.ui.components.SongRowItem
+import com.example.ui.components.SpringArtworkImage
 import com.example.ui.components.adaptiveBackdropBlur
 import com.example.ui.theme.DarkGlassOpaque
 import com.example.ui.theme.DestructiveRose
@@ -133,8 +134,14 @@ fun PlaylistDetailScreen(
         ?: remember { mutableStateOf(emptyList()) }
     val topCharts by repository?.topChartsState?.collectAsState()
         ?: remember { mutableStateOf(emptyList()) }
+    val sharedPlaylists by repository?.sharedPlaylistsState?.collectAsState()
+        ?: remember { mutableStateOf(emptyList()) }
 
-    val livePlaylist = remember(playlist, userPlaylists, favorites) {
+    var remoteLoadedPlaylist by remember(playlist.id) { mutableStateOf<Playlist?>(null) }
+    var isLoadingRemote by remember(playlist.id) { mutableStateOf(false) }
+
+    val livePlaylist = remember(playlist, userPlaylists, favorites, remoteLoadedPlaylist) {
+        val remote = remoteLoadedPlaylist
         when {
             playlist.id == "pl_liked_songs" -> playlist.copy(
                 subtitle = "${favorites.size} favorite tracks",
@@ -142,13 +149,40 @@ fun PlaylistDetailScreen(
                 songCount = favorites.size,
                 songs = favorites
             )
+            remote != null -> remote
             else -> userPlaylists.find { it.id == playlist.id } ?: playlist
+        }
+    }
+
+    LaunchedEffect(playlist.id) {
+        if (livePlaylist.songs.isEmpty() && livePlaylist.id != "pl_liked_songs" && repository != null) {
+            isLoadingRemote = true
+            try {
+                val full = repository.getPlaylistDetails(playlist.id)
+                if (full.songs.isNotEmpty()) {
+                    remoteLoadedPlaylist = full
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("PlaylistDetailScreen", "Failed to load playlist details: ${e.message}")
+            } finally {
+                isLoadingRemote = false
+            }
         }
     }
 
     val isUserOwned = livePlaylist.id != "pl_liked_songs" &&
         userPlaylists.any { it.id == livePlaylist.id } &&
         PresetCatalog.PRESET_PLAYLISTS.none { it.id == livePlaylist.id }
+
+    val isAlreadyInLibrary = remember(livePlaylist.id, userPlaylists) {
+        livePlaylist.id == "pl_liked_songs" ||
+        userPlaylists.any { it.id == livePlaylist.id } ||
+        PresetCatalog.PRESET_PLAYLISTS.any { it.id == livePlaylist.id }
+    }
+
+    val isSharedPlaylist = remember(livePlaylist.id, sharedPlaylists) {
+        sharedPlaylists.any { it.id == livePlaylist.id }
+    }
 
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showEditDialog by remember { mutableStateOf(false) }
@@ -307,14 +341,15 @@ fun PlaylistDetailScreen(
         contentAlignment = Alignment.TopCenter
     ) {
         if (livePlaylist.coverUrl.isNotBlank()) {
-            AsyncImage(
-                model = livePlaylist.coverUrl,
+            SpringArtworkImage(
+                url = livePlaylist.coverUrl,
                 contentDescription = null,
+                sizeDp = 120,
+                enableThumbnailPlaceholder = false,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(380.dp)
                     .adaptiveBackdropBlur(38.dp),
-                contentScale = ContentScale.Crop,
                 alpha = 0.28f
             )
             Box(
@@ -478,11 +513,12 @@ fun PlaylistDetailScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             if (livePlaylist.coverUrl.isNotBlank()) {
-                                AsyncImage(
-                                    model = livePlaylist.coverUrl,
+                                SpringArtworkImage(
+                                    url = livePlaylist.coverUrl,
                                     contentDescription = livePlaylist.title,
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.Crop
+                                    sizeDp = 220,
+                                    enableThumbnailPlaceholder = true,
+                                    modifier = Modifier.fillMaxSize()
                                 )
                             } else {
                                 Icon(
@@ -516,6 +552,31 @@ fun PlaylistDetailScreen(
                             textAlign = TextAlign.Center,
                             maxLines = 2
                         )
+
+                        if (isSharedPlaylist && isAlreadyInLibrary) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(WhiteHighlightSoft)
+                                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = "Saved to Library",
+                                    tint = SoftWhite,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Saved to Library",
+                                    color = SoftWhite,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -615,6 +676,39 @@ fun PlaylistDetailScreen(
                                 }
                             }
                         }
+
+                        if (!isAlreadyInLibrary) {
+                            LiquidGlassPill(
+                                onClick = {
+                                    scope.launch {
+                                        repository?.saveSharedPlaylistToLibrary(livePlaylist)
+                                        Toast.makeText(context, "Saved \"${livePlaylist.title}\" to your library!", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("btn_save_to_library")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.BookmarkAdd,
+                                        contentDescription = "Save to Library",
+                                        tint = SoftWhite,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "Save",
+                                        color = SoftWhite,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -630,31 +724,46 @@ fun PlaylistDetailScreen(
                                 .padding(24.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Text(
-                                text = "No tracks in this collection",
-                                color = SoftWhite,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                textAlign = TextAlign.Center
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = if (isUserOwned) "Tap Add Songs to search and build this playlist." else "Play or favorite songs to populate this list.",
-                                color = Silver,
-                                fontSize = 13.sp,
-                                textAlign = TextAlign.Center
-                            )
-                            if (isUserOwned) {
+                            if (isLoadingRemote) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(32.dp),
+                                    color = SoftWhite,
+                                    strokeWidth = 2.5.dp
+                                )
                                 Spacer(modifier = Modifier.height(14.dp))
-                                Button(
-                                    onClick = { showAddSongsSheet = true },
-                                    shape = RoundedCornerShape(50),
-                                    colors = ButtonDefaults.buttonColors(containerColor = SoftWhite, contentColor = MidnightBlack),
-                                    modifier = Modifier.height(48.dp)
-                                ) {
-                                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Add Songs", fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = "Loading playlist tracks...",
+                                    color = SoftWhite,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            } else {
+                                Text(
+                                    text = "No tracks in this collection",
+                                    color = SoftWhite,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = if (isUserOwned) "Tap Add Songs to search and build this playlist." else "Play or favorite songs to populate this list.",
+                                    color = Silver,
+                                    fontSize = 13.sp,
+                                    textAlign = TextAlign.Center
+                                )
+                                if (isUserOwned) {
+                                    Spacer(modifier = Modifier.height(14.dp))
+                                    Button(
+                                        onClick = { showAddSongsSheet = true },
+                                        shape = RoundedCornerShape(50),
+                                        colors = ButtonDefaults.buttonColors(containerColor = SoftWhite, contentColor = MidnightBlack),
+                                        modifier = Modifier.height(48.dp)
+                                    ) {
+                                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Add Songs", fontWeight = FontWeight.Bold)
+                                    }
                                 }
                             }
                         }
@@ -829,11 +938,11 @@ fun PlaylistDetailScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     if (candidate.coverUrl.isNotBlank()) {
-                                        AsyncImage(
-                                            model = candidate.coverUrl,
+                                        SpringArtworkImage(
+                                            url = candidate.coverUrl,
                                             contentDescription = candidate.title,
-                                            modifier = Modifier.fillMaxSize(),
-                                            contentScale = ContentScale.Crop
+                                            sizeDp = 44,
+                                            modifier = Modifier.fillMaxSize()
                                         )
                                     } else {
                                         Icon(Icons.Default.MusicNote, contentDescription = null, tint = MutedGrey)

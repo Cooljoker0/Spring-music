@@ -61,9 +61,33 @@
         "customThemePrompt": { "type": "string", "description": "User prompt for AI theme customization" },
         "primaryColorHex": { "type": "string", "description": "Custom primary color hex code" },
         "accentColorHex": { "type": "string", "description": "Custom accent color hex code" },
+        "preferredLanguages": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Preferred music languages selected by user (empty = all languages)"
+        },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Update timestamp" }
       },
       "required": ["userId"]
+    },
+    "SharedPlaylist": {
+      "title": "SharedPlaylist",
+      "description": "Admin curated or imported playlist published globally to Home",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Playlist ID" },
+        "title": { "type": "string", "description": "Playlist title" },
+        "description": { "type": "string", "description": "Playlist description" },
+        "coverUrl": { "type": "string", "description": "Playlist cover image URL" },
+        "songCount": { "type": "integer", "description": "Number of songs" },
+        "songsJson": { "type": "string", "description": "Serialized JSON list of songs" },
+        "isSpotifyImport": { "type": "boolean", "description": "True if imported playlist" },
+        "publishedByAdmin": { "type": "boolean", "description": "True when published by admin" },
+        "curatorName": { "type": "string", "description": "Curator display name" },
+        "curatorEmail": { "type": "string", "description": "Curator email" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last updated timestamp" }
+      },
+      "required": ["id", "title"]
     }
   },
   "firestore": {
@@ -82,6 +106,10 @@
     "/users/{userId}/settings/{settingId}": {
       "schema": "UserSettings",
       "description": "User settings subcollection"
+    },
+    "/shared_playlists/{playlistId}": {
+      "schema": "SharedPlaylist",
+      "description": "Global shared playlists published by Admin for all users on Home"
     }
   }
 }

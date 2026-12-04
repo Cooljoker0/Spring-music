@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -89,7 +88,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -101,7 +99,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
-import coil.compose.AsyncImage
 import com.example.data.model.Song
 import com.example.data.model.SongLyrics
 import com.example.data.recommendation.FeedbackType
@@ -110,7 +107,6 @@ import com.example.ui.theme.DestructiveRose
 import com.example.ui.theme.DisplayFontFamily
 import com.example.ui.theme.Graphite
 import com.example.ui.theme.GraphiteElevated
-import com.example.ui.theme.LocalAppCustomTheme
 import com.example.ui.theme.MidnightBlack
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.MutedGrey
@@ -163,7 +159,6 @@ fun FullPlayerSheet(
     }
 
     val context = LocalContext.current
-    val theme = LocalAppCustomTheme.current
 
     var showQueue by remember { mutableStateOf(false) }
     var showLyrics by remember { mutableStateOf(false) }
@@ -211,13 +206,14 @@ fun FullPlayerSheet(
         ) { cover ->
             Box(modifier = Modifier.fillMaxSize()) {
                 if (cover.isNotBlank()) {
-                    AsyncImage(
-                        model = cover,
+                    SpringArtworkImage(
+                        url = cover,
                         contentDescription = null,
+                        sizeDp = 120,
+                        enableThumbnailPlaceholder = false,
                         modifier = Modifier
                             .fillMaxSize()
                             .adaptiveBackdropBlur(42.dp),
-                        contentScale = ContentScale.Crop,
                         alpha = 0.42f
                     )
                 }
@@ -493,11 +489,12 @@ fun FullPlayerSheet(
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (song.coverUrl.isNotBlank()) {
-                                    AsyncImage(
-                                        model = song.coverUrl,
+                                    SpringArtworkImage(
+                                        url = song.coverUrl,
                                         contentDescription = "Artwork for ${song.title}",
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentScale = ContentScale.Crop
+                                        sizeDp = 360,
+                                        enableThumbnailPlaceholder = true,
+                                        modifier = Modifier.fillMaxSize()
                                     )
                                 } else {
                                     Icon(
@@ -876,11 +873,11 @@ private fun QueueStage(
                         contentAlignment = Alignment.Center
                     ) {
                         if (currentSong.coverUrl.isNotBlank()) {
-                            AsyncImage(
-                                model = currentSong.coverUrl,
+                            SpringArtworkImage(
+                                url = currentSong.coverUrl,
                                 contentDescription = currentSong.title,
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = ContentScale.Crop
+                                sizeDp = 46,
+                                modifier = Modifier.fillMaxSize()
                             )
                         }
                         Box(
@@ -1094,11 +1091,11 @@ private fun QueueStage(
                         contentAlignment = Alignment.Center
                     ) {
                         if (item.coverUrl.isNotBlank()) {
-                            AsyncImage(
-                                model = item.coverUrl,
+                            SpringArtworkImage(
+                                url = item.coverUrl,
                                 contentDescription = item.title,
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = ContentScale.Crop
+                                sizeDp = 44,
+                                modifier = Modifier.fillMaxSize()
                             )
                         } else {
                             Icon(Icons.Default.MusicNote, contentDescription = null, tint = MutedGrey)

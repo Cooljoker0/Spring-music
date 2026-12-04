@@ -1,15 +1,17 @@
 package com.example.updater
 
-import android.app.Activity
 import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import com.example.BuildConfig
+import com.example.R
+import com.example.core.network.OptimizedNetworkStack
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,7 +29,6 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 
 data class AppUpdateInfo(
     val versionCode: Int = 1,
@@ -70,12 +71,9 @@ object AppUpdateManager {
     private fun getFirestore(): FirebaseFirestore {
         val ctx = appContext
         if (ctx != null) {
-            val dbIdRes = ctx.resources.getIdentifier("firestore_database_id", "string", ctx.packageName)
-            if (dbIdRes != 0) {
-                val dbId = ctx.getString(dbIdRes)
-                if (dbId.isNotBlank()) {
-                    return FirebaseFirestore.getInstance(dbId)
-                }
+            val dbId = runCatching { ctx.getString(R.string.firestore_database_id) }.getOrNull()
+            if (!dbId.isNullOrBlank()) {
+                return FirebaseFirestore.getInstance(dbId)
             }
         }
         return FirebaseFirestore.getInstance()
@@ -84,14 +82,9 @@ object AppUpdateManager {
     private val scope = CoroutineScope(Dispatchers.IO)
 
     private val cookieJar = InMemoryCookieJar()
-    private val httpClient = OkHttpClient.Builder()
-        .cookieJar(cookieJar)
-        .connectTimeout(60, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .retryOnConnectionFailure(true)
-        .build()
+    private val httpClient: OkHttpClient by lazy {
+        OptimizedNetworkStack.newUpdateClient(cookieJar)
+    }
 
     val currentVersionCode: Int = try {
         BuildConfig.APP_VERSION_CODE
@@ -253,7 +246,7 @@ object AppUpdateManager {
         _updateAvailable.value = null
         if (context != null && forVersionCode != null) {
             val prefs = context.getSharedPreferences("spring_updater_prefs", Context.MODE_PRIVATE)
-            prefs.edit().putInt("dismissed_version_code", forVersionCode).apply()
+            prefs.edit { putInt("dismissed_version_code", forVersionCode) }
         }
     }
 
@@ -308,15 +301,11 @@ object AppUpdateManager {
         val tagRegex = Regex("""github\.com/([^/]+)/([^/]+)/releases/tag/([^/?#]+)""")
         val latestRegex = Regex("""github\.com/([^/]+)/([^/]+)/releases(?:/latest)?/?$""")
 
+        val tagMatch = tagRegex.find(trimmed)
+        val latestMatch = latestRegex.find(trimmed)
         val (owner, repo, tag) = when {
-            tagRegex.containsMatchIn(trimmed) -> {
-                val match = tagRegex.find(trimmed)!!
-                Triple(match.groupValues[1], match.groupValues[2], match.groupValues[3])
-            }
-            latestRegex.containsMatchIn(trimmed) -> {
-                val match = latestRegex.find(trimmed)!!
-                Triple(match.groupValues[1], match.groupValues[2], "latest")
-            }
+            tagMatch != null -> Triple(tagMatch.groupValues[1], tagMatch.groupValues[2], tagMatch.groupValues[3])
+            latestMatch != null -> Triple(latestMatch.groupValues[1], latestMatch.groupValues[2], "latest")
             else -> return@withContext null
         }
 
@@ -361,13 +350,13 @@ object AppUpdateManager {
     fun openInBrowser(context: Context, url: String) {
         val browserUrl = getBrowserFriendlyUrl(url)
         try {
-            val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(browserUrl)).apply {
+            val browserIntent = Intent(Intent.ACTION_VIEW, browserUrl.toUri()).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(browserIntent)
         } catch (_: Exception) {
             try {
-                val fallbackIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url.trim())).apply {
+                val fallbackIntent = Intent(Intent.ACTION_VIEW, url.trim().toUri()).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 context.startActivity(fallbackIntent)
@@ -382,7 +371,7 @@ object AppUpdateManager {
         return try {
             val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
             val downloadUrl = normalizeDownloadUrl(info.downloadUrl)
-            val request = DownloadManager.Request(Uri.parse(downloadUrl)).apply {
+            val request = DownloadManager.Request(downloadUrl.toUri()).apply {
                 setTitle("Spring Music v${info.versionName}")
                 setDescription("Downloading APK update package...")
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
@@ -644,7 +633,6 @@ object AppUpdateManager {
                     throw IllegalStateException("File host required browser confirmation. Opening Chrome to download.")
                 }
 
-                apkFile.setReadable(true, false)
                 _downloadedApkFile.value = apkFile
                 _downloadProgress.value = 1.0f
                 _statusMessage.value = "Download completed! Preparing installer..."
@@ -677,7 +665,7 @@ object AppUpdateManager {
                 _statusMessage.value = "Please allow 'Install unknown apps' in Settings, then tap Install Update again."
                 val intent = Intent(
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:${context.packageName}")
+                    "package:${context.packageName}".toUri()
                 ).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
@@ -694,7 +682,6 @@ object AppUpdateManager {
                 val targetDir = File(context.cacheDir, "apk_updates").apply { mkdirs() }
                 val dest = File(targetDir, apkFile.name)
                 apkFile.copyTo(dest, overwrite = true)
-                dest.setReadable(true, false)
                 dest
             } catch (_: Exception) {
                 apkFile
@@ -709,14 +696,6 @@ object AppUpdateManager {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-
-        try {
-            val resolveInfos = context.packageManager.queryIntentActivities(installIntent, 0)
-            for (resolveInfo in resolveInfos) {
-                val pkg = resolveInfo.activityInfo.packageName
-                context.grantUriPermission(pkg, apkUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-        } catch (_: Exception) {}
 
         try {
             context.startActivity(installIntent)

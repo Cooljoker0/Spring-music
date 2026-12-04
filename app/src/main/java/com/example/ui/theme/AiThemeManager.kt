@@ -2,6 +2,7 @@ package com.example.ui.theme
 
 import android.content.Context
 import androidx.compose.runtime.compositionLocalOf
+import androidx.core.content.edit
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -168,19 +169,19 @@ object AiThemeManager {
         when (preset) {
             AppThemePreset.NOCTURNE_JADE -> {
                 _currentTheme.value = MidnightGlassTheme
-                prefs.edit().putString(KEY_PRESET_ID, preset.id).apply()
+                prefs.edit { putString(KEY_PRESET_ID, preset.id) }
             }
             AppThemePreset.APPLE_LIQUID_GLASS -> {
                 _currentTheme.value = FrostedSilverTheme
-                prefs.edit().putString(KEY_PRESET_ID, preset.id).apply()
+                prefs.edit { putString(KEY_PRESET_ID, preset.id) }
             }
             AppThemePreset.OBSIDIAN_GOLD -> {
                 _currentTheme.value = ObsidianMatteTheme
-                prefs.edit().putString(KEY_PRESET_ID, preset.id).apply()
+                prefs.edit { putString(KEY_PRESET_ID, preset.id) }
             }
             AppThemePreset.ARCTIC_SAPPHIRE -> {
                 _currentTheme.value = CrystalMistTheme
-                prefs.edit().putString(KEY_PRESET_ID, preset.id).apply()
+                prefs.edit { putString(KEY_PRESET_ID, preset.id) }
             }
             AppThemePreset.CUSTOM_AI -> {
                 init(context)
@@ -207,19 +208,19 @@ object AiThemeManager {
             AppThemePreset.ARCTIC_SAPPHIRE.id -> normalized.id
             else -> AppThemePreset.CUSTOM_AI.id
         }
-        prefs.edit()
-            .putString(KEY_PRESET_ID, storedId)
-            .putString(KEY_THEME_PROMPT, normalized.prompt)
-            .putString(KEY_PRIMARY_HEX, colorToHex(normalized.primaryColor))
-            .putString(KEY_ACCENT_HEX, colorToHex(normalized.accentColor))
-            .putString(KEY_NAME, normalized.name)
-            .apply()
+        prefs.edit {
+            putString(KEY_PRESET_ID, storedId)
+            putString(KEY_THEME_PROMPT, normalized.prompt)
+            putString(KEY_PRIMARY_HEX, colorToHex(normalized.primaryColor))
+            putString(KEY_ACCENT_HEX, colorToHex(normalized.accentColor))
+            putString(KEY_NAME, normalized.name)
+        }
     }
 
     fun resetToDefault(context: Context) {
         _currentTheme.value = MidnightGlassTheme
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().clear().apply()
+        prefs.edit { clear() }
     }
 
     fun generateThemeFromPrompt(prompt: String): CustomAppTheme {

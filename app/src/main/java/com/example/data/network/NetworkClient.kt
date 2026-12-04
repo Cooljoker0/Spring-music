@@ -5,25 +5,28 @@ import com.example.data.model.Playlist
 import com.example.data.model.PlaylistItemDto
 import com.example.data.model.Song
 import com.example.data.model.SongItemDto
+import com.example.BuildConfig
+import com.example.core.network.OptimizedNetworkStack
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
-import java.util.concurrent.TimeUnit
 
 object NetworkClient {
     private const val BASE_URL = "https://spring-fqiz24.v2.appdeploy.ai/"
 
     private val okHttpClient: OkHttpClient by lazy {
-        val logging = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BASIC
-        }
-        OkHttpClient.Builder()
-            .addInterceptor(logging)
-            .connectTimeout(15L, TimeUnit.SECONDS)
-            .readTimeout(20L, TimeUnit.SECONDS)
+        OptimizedNetworkStack.apiClient.newBuilder()
+            .apply {
+                if (BuildConfig.DEBUG) {
+                    val logging = HttpLoggingInterceptor().apply {
+                        level = HttpLoggingInterceptor.Level.BASIC
+                    }
+                    addInterceptor(logging)
+                }
+            }
             .build()
     }
 
@@ -145,7 +148,8 @@ object NetworkClient {
             audioUrl = bestAudioUrl,
             durationMs = durationMs,
             mood = moodTag,
-            qualityList = qualities
+            qualityList = qualities,
+            language = dto.language?.trim()?.lowercase().orEmpty()
         )
     }
 

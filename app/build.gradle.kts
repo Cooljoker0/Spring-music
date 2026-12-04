@@ -182,6 +182,9 @@ android {
             isIncludeAndroidResources = true
         }
     }
+    lint {
+        lintConfig = file("lint.xml")
+    }
 }
 
 
@@ -219,6 +222,10 @@ dependencies {
     // Coil Image Loading
     implementation(libs.coil.compose)
 
+    // Background Delta Sync & Baseline Profiles
+    implementation(libs.androidx.work.runtime.ktx)
+    implementation(libs.androidx.profileinstaller)
+
     // Firebase & Auth
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.firestore)
@@ -229,7 +236,10 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)
-    testImplementation("androidx.test:core:1.6.1")
+    testImplementation(libs.androidx.test.core)
+    testImplementation(libs.androidx.work.testing)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.okhttp.mockwebserver)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))

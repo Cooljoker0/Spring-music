@@ -109,8 +109,52 @@ test("Alice can save and read her settings", async () => {
       stopOnTaskRemoved: true,
       customThemePrompt: "neon emerald synthwave",
       primaryColorHex: "#00FF88",
-      accentColorHex: "#FF007F"
+      accentColorHex: "#FF007F",
+      preferredLanguages: ["hindi", "english"]
     })
   );
   await assertSucceeds(aliceDb.doc(`users/${ALICE_UID}/settings/preferences`).get());
+});
+
+test("Settings rejects oversized preferredLanguages list", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const tooMany = Array.from({ length: 25 }, (_, i) => `lang_${i}`);
+  await assertFails(
+    aliceDb.doc(`users/${ALICE_UID}/settings/preferences`).set({
+      userId: ALICE_UID,
+      preferredLanguages: tooMany
+    })
+  );
+});
+
+test("Shared playlists: anyone can read and valid admin playlist publish succeeds", async () => {
+  const adminDb = testEnv.authenticatedContext(ALICE_UID, { email: "meta58583200@gmail.com" }).firestore();
+  await assertSucceeds(
+    adminDb.doc("shared_playlists/spring_admin_1").set({
+      id: "spring_admin_1",
+      title: "Admin Picks",
+      description: "Curated hits",
+      coverUrl: "https://example.com/cover.jpg",
+      songCount: 1,
+      songsJson: "[]",
+      isSpotifyImport: true,
+      publishedByAdmin: true,
+      curatorName: "Spring Admin",
+      curatorEmail: "meta58583200@gmail.com"
+    })
+  );
+
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  await assertSucceeds(unauthDb.collection("shared_playlists").get());
+  await assertSucceeds(unauthDb.doc("shared_playlists/spring_admin_1").get());
+});
+
+test("Shared playlists: invalid empty title fails validation", async () => {
+  const adminDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  await assertFails(
+    adminDb.doc("shared_playlists/spring_bad_1").set({
+      id: "spring_bad_1",
+      title: ""
+    })
+  );
 });

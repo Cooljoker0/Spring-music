@@ -46,8 +46,6 @@ private fun createDarkColorScheme(customTheme: CustomAppTheme): androidx.compose
 
 @Composable
 fun MyApplicationTheme(
-    darkTheme: Boolean = true,
-    dynamicColor: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val customTheme by AiThemeManager.currentTheme.collectAsState()

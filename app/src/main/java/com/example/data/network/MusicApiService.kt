@@ -9,10 +9,18 @@ import retrofit2.http.Query
 
 interface MusicApiService {
     @GET("api/music/search")
-    suspend fun searchSongs(@Query("q") query: String): SearchResponseDto
+    suspend fun searchSongs(
+        @Query("q") query: String,
+        @Query("page") page: Int = 1,
+        @Query("limit") limit: Int = 20
+    ): SearchResponseDto
 
     @GET("api/music/playlists")
-    suspend fun searchPlaylists(@Query("q") query: String): PlaylistsResponseDto
+    suspend fun searchPlaylists(
+        @Query("q") query: String,
+        @Query("page") page: Int = 1,
+        @Query("limit") limit: Int = 20
+    ): PlaylistsResponseDto
 
     @GET("api/music/playlist/{id}")
     suspend fun getPlaylistDetail(@Path("id") playlistId: String): PlaylistDetailResponseDto

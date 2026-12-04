@@ -1,6 +1,8 @@
 package com.example.data.network
 
 import android.content.Context
+import androidx.core.content.edit
+import com.example.core.network.OptimizedNetworkStack
 import com.example.data.model.Song
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -8,7 +10,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.TimeUnit
 
 data class JukeboxStatus(
     val isAvailable: Boolean,
@@ -22,13 +23,8 @@ object JukeboxClient {
     private const val PREFS_NAME = "spring_prefs"
     private const val KEY_JUKEBOX_URL = "jukebox_server_url"
 
-    private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(35, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .build()
-    }
+    private val httpClient: OkHttpClient
+        get() = OptimizedNetworkStack.apiClient
 
     fun getServerUrl(context: Context? = null): String {
         if (context == null) return DEFAULT_SERVER_URL
@@ -43,17 +39,15 @@ object JukeboxClient {
 
     fun setServerUrl(context: Context, url: String) {
         val trimmed = url.trim().trimEnd('/')
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_JUKEBOX_URL, if (trimmed == DEFAULT_SERVER_URL) null else trimmed)
-            .apply()
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+            putString(KEY_JUKEBOX_URL, if (trimmed == DEFAULT_SERVER_URL) null else trimmed)
+        }
     }
 
     fun resetServerUrl(context: Context) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .remove(KEY_JUKEBOX_URL)
-            .apply()
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+            remove(KEY_JUKEBOX_URL)
+        }
     }
 
     /**

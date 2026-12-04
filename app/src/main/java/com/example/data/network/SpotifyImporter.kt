@@ -1,8 +1,6 @@
 package com.example.data.network
 
-import com.example.data.model.AudioQuality
-import com.example.data.model.Playlist
-import com.example.data.model.Song
+import com.example.core.network.OptimizedNetworkStack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -12,9 +10,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.URL
 import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
 data class SpotifyImportedTrack(
@@ -35,13 +31,8 @@ data class SpotifyImportResult(
 
 object SpotifyImporter {
 
-    private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .build()
-    }
+    private val httpClient: OkHttpClient
+        get() = OptimizedNetworkStack.apiClient
 
     private fun decodeHtml(value: String): String {
         return value
@@ -220,8 +211,43 @@ object SpotifyImporter {
     }
 
     suspend fun importPlaylist(url: String): SpotifyImportResult = withContext(Dispatchers.IO) {
-        val playlistId = parsePlaylistId(url)
-            ?: throw IllegalArgumentException("Please paste a valid public playlist URL (e.g. https://open.spotify.com/playlist/...)")
+        var resolvedInputUrl = url.trim()
+        if (resolvedInputUrl.contains("spotify.link/")) {
+            try {
+                val req = Request.Builder().url(resolvedInputUrl).head().build()
+                val resp = httpClient.newCall(req).execute()
+                val finalUrl = resp.request.url.toString()
+                if (finalUrl.contains("/playlist/") || finalUrl.contains("/track/")) {
+                    resolvedInputUrl = finalUrl
+                }
+            } catch (_: Exception) {}
+        }
+
+        // If user pasted a direct Spotify track link, resolve it immediately via Jukebox metadata
+        val directTrackMatch = Regex("""(?:open\.spotify\.com|spotify\.com)/track/([A-Za-z0-9]+)|spotify:track:([A-Za-z0-9]+)""")
+            .find(resolvedInputUrl)
+        if (directTrackMatch != null) {
+            val trackId = directTrackMatch.groupValues[1].ifBlank { directTrackMatch.groupValues[2] }
+            val jbMeta = JukeboxClient.getMetadata(trackId)
+                ?: throw IllegalStateException("Unable to load details for this Spotify song link.")
+            val singleTrack = SpotifyImportedTrack(
+                id = jbMeta.spotifyTrackId,
+                title = jbMeta.track,
+                artist = jbMeta.artist,
+                album = jbMeta.album ?: "Single",
+                cover = jbMeta.artwork.orEmpty(),
+                durationMs = jbMeta.durationMs
+            )
+            return@withContext SpotifyImportResult(
+                title = "${jbMeta.track} - Single",
+                thumbnail = jbMeta.artwork.orEmpty(),
+                playlistUrl = "https://open.spotify.com/track/$trackId",
+                tracks = listOf(singleTrack)
+            )
+        }
+
+        val playlistId = parsePlaylistId(resolvedInputUrl)
+            ?: throw IllegalArgumentException("Please paste a valid public Spotify playlist or song URL")
 
         val playlistUrl = "https://open.spotify.com/playlist/$playlistId"
         val headers = mapOf(

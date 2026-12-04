@@ -56,13 +56,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.example.data.model.Song
 import com.example.data.recommendation.FeedbackType
 import com.example.data.recommendation.MadeForYouMix
@@ -151,43 +149,43 @@ fun MadeForYouMixCard(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(1.5.dp)
                     ) {
-                        AsyncImage(
-                            model = mix.collageUrls[0],
+                        SpringArtworkImage(
+                            url = mix.collageUrls[0],
                             contentDescription = null,
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                            contentScale = ContentScale.Crop
+                            sizeDp = 80,
+                            modifier = Modifier.weight(1f).fillMaxHeight()
                         )
-                        AsyncImage(
-                            model = mix.collageUrls[1],
+                        SpringArtworkImage(
+                            url = mix.collageUrls[1],
                             contentDescription = null,
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                            contentScale = ContentScale.Crop
+                            sizeDp = 80,
+                            modifier = Modifier.weight(1f).fillMaxHeight()
                         )
                     }
                     Row(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(1.5.dp)
                     ) {
-                        AsyncImage(
-                            model = mix.collageUrls[2],
+                        SpringArtworkImage(
+                            url = mix.collageUrls[2],
                             contentDescription = null,
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                            contentScale = ContentScale.Crop
+                            sizeDp = 80,
+                            modifier = Modifier.weight(1f).fillMaxHeight()
                         )
-                        AsyncImage(
-                            model = mix.collageUrls[3],
+                        SpringArtworkImage(
+                            url = mix.collageUrls[3],
                             contentDescription = null,
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                            contentScale = ContentScale.Crop
+                            sizeDp = 80,
+                            modifier = Modifier.weight(1f).fillMaxHeight()
                         )
                     }
                 }
             } else if (mix.collageUrls.isNotEmpty()) {
-                AsyncImage(
-                    model = mix.collageUrls.first(),
+                SpringArtworkImage(
+                    url = mix.collageUrls.first(),
                     contentDescription = mix.title,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
+                    sizeDp = 160,
+                    modifier = Modifier.fillMaxSize()
                 )
             } else {
                 Icon(
@@ -271,15 +269,15 @@ fun RecommendationCarousel(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (!section.seedImageUrl.isNullOrBlank()) {
-                    AsyncImage(
-                        model = section.seedImageUrl,
+                    SpringArtworkImage(
+                        url = section.seedImageUrl,
                         contentDescription = section.title,
+                        sizeDp = 42,
                         modifier = Modifier
                             .size(42.dp)
                             .clip(CircleShape)
                             .background(theme.cardBackground)
-                            .border(0.7.dp, WhiteHighlight, CircleShape),
-                        contentScale = ContentScale.Crop
+                            .border(0.7.dp, WhiteHighlight, CircleShape)
                     )
                     Spacer(modifier = Modifier.width(12.dp))
                 }
@@ -386,11 +384,11 @@ fun RecommendationCard(
             contentAlignment = Alignment.Center
         ) {
             if (song.coverUrl.isNotBlank()) {
-                AsyncImage(
-                    model = song.coverUrl,
+                SpringArtworkImage(
+                    url = song.coverUrl,
                     contentDescription = song.title,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
+                    sizeDp = 150,
+                    modifier = Modifier.fillMaxSize()
                 )
             } else {
                 Icon(

@@ -1,6 +1,12 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.provider.OpenableColumns
+import com.example.auth.AuthManager
+import com.example.data.importer.AmazonPlaylistUrlValidator
+import com.example.data.importer.PlaylistImportManager
 import com.example.data.local.MediaCacheManager
 import com.example.data.local.PlaylistDao
 import com.example.data.local.SavedSongEntity
@@ -30,11 +36,20 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+import com.example.core.network.AdaptiveNetworkManager
+import com.example.core.network.NetworkTier
+import com.example.core.perf.DataSaverPreferences
+import com.example.core.perf.MusicLanguagePreferences
 import com.example.data.firestore.FirestoreSyncManager
+import com.example.data.local.CachedFeedEntity
+import com.example.data.local.PendingSyncMutationEntity
 import com.example.data.local.SpringDatabase
 import com.example.data.recommendation.FeedbackType
 import com.example.data.recommendation.RecommendationEngine
 import com.example.data.recommendation.RecommendationSectionsState
+import com.example.data.sync.DeltaSyncScheduler
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.flatMapLatest
 
 data class PlaylistImportStatus(
     val isImporting: Boolean = false,
@@ -46,13 +61,67 @@ data class PlaylistImportStatus(
     val completedPlaylist: Playlist? = null
 )
 
+data class PagedSearchResult(
+    val songs: List<Song>,
+    val page: Int,
+    val hasMore: Boolean,
+    val fromCache: Boolean = false
+)
+
 class MusicRepository(
     private val songDao: SongDao,
     private val playlistDao: PlaylistDao,
     private val context: Context,
     private val firestoreSyncManager: FirestoreSyncManager? = null
 ) {
+    companion object {
+        private const val FEED_KEY_TOP_CHARTS = "top_charts"
+        private const val FEED_KEY_NEW_RELEASES = "new_releases"
+        private const val FEED_TTL_NORMAL_MS = 3L * 60L * 60L * 1000L
+        private const val FEED_TTL_SAVER_MS = 12L * 60L * 60L * 1000L
+
+        private fun topChartsFeedKey(langs: Set<String> = MusicLanguagePreferences.current): String {
+            val sig = MusicLanguagePreferences.selectionSignature(langs)
+            return if (sig == "all") FEED_KEY_TOP_CHARTS else "${FEED_KEY_TOP_CHARTS}_$sig"
+        }
+
+        private fun newReleasesFeedKey(langs: Set<String> = MusicLanguagePreferences.current): String {
+            val sig = MusicLanguagePreferences.selectionSignature(langs)
+            return if (sig == "all") FEED_KEY_NEW_RELEASES else "${FEED_KEY_NEW_RELEASES}_$sig"
+        }
+
+        fun parseSongsJsonStatic(jsonStr: String): List<Song> {
+            if (jsonStr.isBlank()) return emptyList()
+            val list = mutableListOf<Song>()
+            try {
+                val array = JSONArray(jsonStr)
+                for (i in 0 until array.length()) {
+                    val obj = array.getJSONObject(i)
+                    list.add(
+                        Song(
+                            id = obj.optString("id"),
+                            title = obj.optString("title"),
+                            artist = obj.optString("artist"),
+                            album = obj.optString("album", "Spring"),
+                            coverUrl = obj.optString("coverUrl"),
+                            audioUrl = obj.optString("audioUrl"),
+                            durationMs = obj.optLong("durationMs", 180000L),
+                            mood = obj.optString("mood", "Spring"),
+                            language = obj.optString("language", ""),
+                            sourceEngine = obj.optString("sourceEngine", "spring_import"),
+                            spotifyId = obj.optString("spotifyId", "").takeIf { it.isNotBlank() },
+                            isDownloaded = obj.optBoolean("isDownloaded", false),
+                            localFilePath = obj.optString("localFilePath", "").takeIf { it.isNotBlank() }
+                        )
+                    )
+                }
+            } catch (_: Exception) {}
+            return list
+        }
+    }
+
     private val repositoryScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val cachedFeedDao by lazy { SpringDatabase.getInstance(context).cachedFeedDao() }
 
     val recommendationEngine: RecommendationEngine by lazy {
         val db = SpringDatabase.getInstance(context)
@@ -79,7 +148,75 @@ class MusicRepository(
     val feedbackListFlow: kotlinx.coroutines.flow.Flow<List<com.example.data.local.RecommendationFeedbackEntity>>
         get() = recommendationEngine.recommendationDao.getAllFeedbackFlow()
 
+    val pendingSyncCountFlow: Flow<Int>
+        get() = cachedFeedDao.observePendingMutationCount()
+
+    val sharedPlaylistsState: StateFlow<List<Playlist>>
+        get() = firestoreSyncManager?.sharedPlaylists ?: MutableStateFlow(emptyList())
+
+    private val _importStatus = MutableStateFlow(PlaylistImportStatus())
+    val importStatus: StateFlow<PlaylistImportStatus> = _importStatus.asStateFlow()
+
+    val amazonImportManager: PlaylistImportManager by lazy {
+        PlaylistImportManager.createDefault(this, context)
+    }
+
+    private val _topChartsState = MutableStateFlow<List<Song>>(emptyList())
+    val topChartsState: StateFlow<List<Song>> = _topChartsState.asStateFlow()
+
+    private val _newReleasesState = MutableStateFlow<List<Song>>(emptyList())
+    val newReleasesState: StateFlow<List<Song>> = _newReleasesState.asStateFlow()
+
+    val selectedLanguages: StateFlow<Set<String>>
+        get() = MusicLanguagePreferences.selectedLanguages
+
     init {
+        // Observe Room cached feeds per active language selection so Home updates immediately
+        @OptIn(ExperimentalCoroutinesApi::class)
+        repositoryScope.launch {
+            MusicLanguagePreferences.selectedLanguages
+                .flatMapLatest { langs -> cachedFeedDao.observeFeed(topChartsFeedKey(langs)) }
+                .collect { entity ->
+                    if (entity != null && entity.songsJson.isNotBlank()) {
+                        val cached = parseSongsJson(entity.songsJson)
+                        if (cached.isNotEmpty()) {
+                            _topChartsState.value = cached
+                        }
+                    } else if (entity == null) {
+                        _topChartsState.value = emptyList()
+                    }
+                }
+        }
+        @OptIn(ExperimentalCoroutinesApi::class)
+        repositoryScope.launch {
+            MusicLanguagePreferences.selectedLanguages
+                .flatMapLatest { langs -> cachedFeedDao.observeFeed(newReleasesFeedKey(langs)) }
+                .collect { entity ->
+                    if (entity != null && entity.songsJson.isNotBlank()) {
+                        val cached = parseSongsJson(entity.songsJson)
+                        if (cached.isNotEmpty()) {
+                            _newReleasesState.value = cached
+                        }
+                    } else if (entity == null) {
+                        _newReleasesState.value = emptyList()
+                    }
+                }
+        }
+        repositoryScope.launch {
+            firestoreSyncManager?.cloudSettings?.collect { settingsMap ->
+                val rawLangs = settingsMap["preferredLanguages"]
+                if (rawLangs is List<*>) {
+                    val langs = rawLangs.mapNotNull { it as? String }
+                    if (MusicLanguagePreferences.setSelectedLanguagesFromCloud(langs)) {
+                        _topChartsState.value = emptyList()
+                        _newReleasesState.value = emptyList()
+                        loadTopChartsIfNeeded(forceRefresh = true)
+                        loadNewReleasesIfNeeded(forceRefresh = true)
+                        recommendationEngine.onLanguagesChanged()
+                    }
+                }
+            }
+        }
         repositoryScope.launch {
             try {
                 recommendationEngine.initialize()
@@ -89,49 +226,159 @@ class MusicRepository(
         }
     }
 
-    private val _importStatus = MutableStateFlow(PlaylistImportStatus())
-    val importStatus: StateFlow<PlaylistImportStatus> = _importStatus.asStateFlow()
-
-    private val _topChartsState = MutableStateFlow<List<Song>>(emptyList())
-    val topChartsState: StateFlow<List<Song>> = _topChartsState.asStateFlow()
-
-    private val _newReleasesState = MutableStateFlow<List<Song>>(emptyList())
-    val newReleasesState: StateFlow<List<Song>> = _newReleasesState.asStateFlow()
-
-    fun loadTopChartsIfNeeded() {
-        if (_topChartsState.value.isNotEmpty()) return
+    fun setPreferredLanguages(languages: Set<String>) {
+        val previousSig = MusicLanguagePreferences.selectionSignature()
+        MusicLanguagePreferences.setSelectedLanguages(languages)
+        val newSig = MusicLanguagePreferences.selectionSignature()
+        if (previousSig != newSig) {
+            _topChartsState.value = emptyList()
+            _newReleasesState.value = emptyList()
+        }
+        loadTopChartsIfNeeded(forceRefresh = true)
+        loadNewReleasesIfNeeded(forceRefresh = true)
         repositoryScope.launch {
+            recommendationEngine.onLanguagesChanged()
+            firestoreSyncManager?.saveSettings(
+                preferredLanguages = MusicLanguagePreferences.current.toList()
+            )
+        }
+    }
+
+    fun loadTopChartsIfNeeded(forceRefresh: Boolean = false) {
+        repositoryScope.launch {
+            val activeLangs = MusicLanguagePreferences.current
+            val feedKey = topChartsFeedKey(activeLangs)
+            val cachedEntity = cachedFeedDao.getFeed(feedKey)
+            val cachedSongs = cachedEntity?.let { parseSongsJson(it.songsJson) }.orEmpty()
+            if (cachedSongs.isNotEmpty() && _topChartsState.value.isEmpty()) {
+                _topChartsState.value = cachedSongs
+            }
+
+            val netStatus = AdaptiveNetworkManager.currentStatus
+            val ds = DataSaverPreferences.current
+            if (!netStatus.isConnected || netStatus.tier == NetworkTier.OFFLINE) {
+                return@launch
+            }
+            if (ds.restrictMobileDataUsage && netStatus.isMetered && cachedSongs.isNotEmpty() && !forceRefresh) {
+                return@launch
+            }
+            val ttl = if (ds.dataSaverEnabled || ds.reduceBackgroundSync || netStatus.tier == NetworkTier.SLOW) {
+                FEED_TTL_SAVER_MS
+            } else {
+                FEED_TTL_NORMAL_MS
+            }
+            val isFresh = cachedEntity != null &&
+                cachedSongs.isNotEmpty() &&
+                (System.currentTimeMillis() - cachedEntity.updatedAt) < ttl
+            if (!forceRefresh && isFresh) return@launch
+
             val trendingFromRecs = recommendationsState.value.sections.firstOrNull {
                 it.categoryKey.contains("trending", true) || it.categoryKey.contains("popular", true)
             }?.songs.orEmpty()
-            val liveCharts = try {
-                searchSongs("Top 50 Global Hits", "Charts")
-            } catch (_: Exception) {
-                emptyList()
+            val limit = if (ds.dataSaverEnabled || netStatus.tier == NetworkTier.SLOW) 10 else 14
+            val queries = MusicLanguagePreferences.buildChartQueries(activeLangs)
+            val liveCharts = mutableListOf<Song>()
+            for (chartQuery in queries) {
+                val batch = try {
+                    searchSongsPaged(chartQuery, "Charts", page = 1, limit = limit).songs
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                liveCharts.addAll(batch)
             }
-            val combined = (liveCharts + trendingFromRecs).distinctBy { it.id }.take(12)
+            val langTrending = MusicLanguagePreferences.filterSongs(
+                trendingFromRecs,
+                activeLangs,
+                allowUnknownFallback = false
+            )
+            val rawCombined = (liveCharts + langTrending).distinctBy { it.id }
+            val strictFiltered = MusicLanguagePreferences.filterSongs(
+                rawCombined,
+                activeLangs,
+                allowUnknownFallback = false
+            )
+            val combined = (if (strictFiltered.isNotEmpty()) strictFiltered else rawCombined).take(16)
             if (combined.isNotEmpty()) {
-                _topChartsState.value = combined
+                if (MusicLanguagePreferences.selectionSignature() == MusicLanguagePreferences.selectionSignature(activeLangs)) {
+                    _topChartsState.value = combined
+                }
+                cachedFeedDao.upsertFeed(
+                    CachedFeedEntity(
+                        feedKey = feedKey,
+                        category = "charts",
+                        songsJson = serializeSongsJson(combined),
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
             }
         }
     }
 
-    fun loadNewReleasesIfNeeded() {
-        if (_newReleasesState.value.isNotEmpty()) return
+    fun loadNewReleasesIfNeeded(forceRefresh: Boolean = false) {
         repositoryScope.launch {
-            val liveReleases = try {
-                searchSongs("New Releases Latest Hits 2025", "New Releases")
-            } catch (_: Exception) {
-                emptyList()
+            val activeLangs = MusicLanguagePreferences.current
+            val feedKey = newReleasesFeedKey(activeLangs)
+            val cachedEntity = cachedFeedDao.getFeed(feedKey)
+            val cachedSongs = cachedEntity?.let { parseSongsJson(it.songsJson) }.orEmpty()
+            if (cachedSongs.isNotEmpty() && _newReleasesState.value.isEmpty()) {
+                _newReleasesState.value = cachedSongs
             }
-            val hindiNew = try {
-                searchSongs("Latest Bollywood New Releases", "New Releases")
-            } catch (_: Exception) {
-                emptyList()
+
+            val netStatus = AdaptiveNetworkManager.currentStatus
+            val ds = DataSaverPreferences.current
+            if (!netStatus.isConnected || netStatus.tier == NetworkTier.OFFLINE) {
+                return@launch
             }
-            val combined = (liveReleases + hindiNew).distinctBy { it.id }.take(16)
+            if (ds.restrictMobileDataUsage && netStatus.isMetered && cachedSongs.isNotEmpty() && !forceRefresh) {
+                return@launch
+            }
+            val ttl = if (ds.dataSaverEnabled || ds.reduceBackgroundSync || netStatus.tier == NetworkTier.SLOW) {
+                FEED_TTL_SAVER_MS
+            } else {
+                FEED_TTL_NORMAL_MS
+            }
+            val isFresh = cachedEntity != null &&
+                cachedSongs.isNotEmpty() &&
+                (System.currentTimeMillis() - cachedEntity.updatedAt) < ttl
+            if (!forceRefresh && isFresh) return@launch
+
+            val isConstrained = ds.dataSaverEnabled || netStatus.tier == NetworkTier.SLOW
+            val releaseQueries = MusicLanguagePreferences.buildNewReleaseQueries(activeLangs).let {
+                if (isConstrained) it.take(1) else it
+            }
+            val liveReleases = mutableListOf<Song>()
+            for (relQuery in releaseQueries) {
+                val batch = try {
+                    searchSongsPaged(
+                        relQuery,
+                        "New Releases",
+                        page = 1,
+                        limit = if (isConstrained) 10 else 14
+                    ).songs
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                liveReleases.addAll(batch)
+            }
+            val distinctReleases = liveReleases.distinctBy { it.id }
+            val strictReleases = MusicLanguagePreferences.filterSongs(
+                distinctReleases,
+                activeLangs,
+                allowUnknownFallback = false
+            )
+            val combined = (if (strictReleases.isNotEmpty()) strictReleases else distinctReleases).take(16)
             if (combined.isNotEmpty()) {
-                _newReleasesState.value = combined
+                if (MusicLanguagePreferences.selectionSignature() == MusicLanguagePreferences.selectionSignature(activeLangs)) {
+                    _newReleasesState.value = combined
+                }
+                cachedFeedDao.upsertFeed(
+                    CachedFeedEntity(
+                        feedKey = feedKey,
+                        category = "new_releases",
+                        songsJson = serializeSongsJson(combined),
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
             }
         }
     }
@@ -141,8 +388,12 @@ class MusicRepository(
     }
 
     fun startBackgroundImport(urlOrName: String) {
-        if (_importStatus.value.isImporting) return
         val trimmed = urlOrName.trim()
+        if (AmazonPlaylistUrlValidator.looksLikeAmazonInput(trimmed)) {
+            amazonImportManager.startImportFromUrl(trimmed)
+            return
+        }
+        if (_importStatus.value.isImporting) return
         val isUrl = trimmed.startsWith("http://", ignoreCase = true) ||
                 trimmed.startsWith("https://", ignoreCase = true) ||
                 trimmed.contains("spotify.com") ||
@@ -177,6 +428,42 @@ class MusicRepository(
         } else {
             startBackgroundImportByName(trimmed)
         }
+    }
+
+    suspend fun saveAmazonImportedPlaylist(
+        title: String,
+        description: String,
+        coverUrl: String,
+        sourceUrl: String,
+        songs: List<Song>
+    ): Playlist = withContext(Dispatchers.IO) {
+        val playlistId = "spring_amz_${System.currentTimeMillis()}"
+        val resolvedTitle = title.trim().ifBlank { "Amazon Music Playlist" }
+        val resolvedCover = coverUrl.ifBlank { songs.firstOrNull { it.coverUrl.isNotBlank() }?.coverUrl.orEmpty() }
+        val resolvedDesc = description.ifBlank {
+            if (sourceUrl.isNotBlank()) "Imported from $sourceUrl" else "Imported from Amazon Music"
+        }
+        val playlist = Playlist(
+            id = playlistId,
+            title = resolvedTitle,
+            description = resolvedDesc,
+            subtitle = "Imported Playlist • ${songs.size} songs",
+            coverUrl = resolvedCover,
+            songCount = songs.size,
+            songs = songs
+        )
+        val entity = UserPlaylistEntity(
+            id = playlistId,
+            title = playlist.title,
+            description = resolvedDesc,
+            coverUrl = playlist.coverUrl,
+            songCount = songs.size,
+            songsJson = serializeSongsJson(songs),
+            isSpotifyImport = true
+        )
+        playlistDao.insertPlaylist(entity)
+        syncPlaylistWithDeltaQueue(entity)
+        playlist
     }
 
     fun startBackgroundImportByName(query: String) {
@@ -249,8 +536,10 @@ class MusicRepository(
     }
 
     suspend fun getUserPlaylistsSync(): List<Playlist> = withContext(Dispatchers.IO) {
+        val downloadsById = runCatching { songDao.getDownloadsSync().associateBy { it.id } }.getOrDefault(emptyMap())
+        val favoriteIds = runCatching { songDao.getFavoritesSync().map { it.id }.toSet() }.getOrDefault(emptySet())
         playlistDao.getAllPlaylistsSync().map { entity ->
-            val songs = parseSongsJson(entity.songsJson)
+            val songs = enrichSongsWithLocalState(parseSongsJson(entity.songsJson), downloadsById, favoriteIds)
             Playlist(
                 id = entity.id,
                 title = entity.title,
@@ -294,174 +583,262 @@ class MusicRepository(
     suspend fun getTopChartsSync(): List<Song> = withContext(Dispatchers.IO) {
         val cached = _topChartsState.value
         if (cached.isNotEmpty()) return@withContext cached
-        val trendingFromRecs = recommendationsState.value.sections.firstOrNull {
-            it.categoryKey.contains("trending", true) || it.categoryKey.contains("popular", true)
-        }?.songs.orEmpty()
-        val liveCharts = try {
-            searchSongs("Top 50 Global Hits", "Charts")
-        } catch (_: Exception) {
-            emptyList()
+        val activeLangs = MusicLanguagePreferences.current
+        val feedKey = topChartsFeedKey(activeLangs)
+        val dbCached = cachedFeedDao.getFeed(feedKey)?.let { parseSongsJson(it.songsJson) }.orEmpty()
+        if (dbCached.isNotEmpty()) {
+            _topChartsState.value = dbCached
+            return@withContext dbCached
         }
-        val combined = (liveCharts + trendingFromRecs).distinctBy { it.id }.take(15)
+        val trendingFromRecs = MusicLanguagePreferences.filterSongs(
+            recommendationsState.value.sections.firstOrNull {
+                it.categoryKey.contains("trending", true) || it.categoryKey.contains("popular", true)
+            }?.songs.orEmpty(),
+            activeLangs,
+            allowUnknownFallback = false
+        )
+        if (!AdaptiveNetworkManager.currentStatus.isConnected) {
+            return@withContext trendingFromRecs
+        }
+        val liveCharts = mutableListOf<Song>()
+        for (chartQuery in MusicLanguagePreferences.buildChartQueries(activeLangs)) {
+            val batch = try {
+                searchSongs(chartQuery, "Charts")
+            } catch (_: Exception) {
+                emptyList()
+            }
+            liveCharts.addAll(batch)
+        }
+        val rawCombined = (liveCharts + trendingFromRecs).distinctBy { it.id }
+        val strict = MusicLanguagePreferences.filterSongs(rawCombined, activeLangs, allowUnknownFallback = false)
+        val combined = (if (strict.isNotEmpty()) strict else rawCombined).take(16)
         if (combined.isNotEmpty()) {
             _topChartsState.value = combined
+            cachedFeedDao.upsertFeed(
+                CachedFeedEntity(
+                    feedKey = feedKey,
+                    category = "charts",
+                    songsJson = serializeSongsJson(combined),
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
         }
         combined
     }
 
-    suspend fun searchSongs(query: String, moodTag: String = "Spring Vibe"): List<Song> = withContext(Dispatchers.IO) {
+    suspend fun searchSongs(query: String, moodTag: String = "Spring Vibe"): List<Song> {
+        return searchSongsPaged(query = query, moodTag = moodTag, page = 1, limit = 20).songs
+    }
+
+    suspend fun searchSongsPaged(
+        query: String,
+        moodTag: String = "Spring Vibe",
+        page: Int = 1,
+        limit: Int = 20
+    ): PagedSearchResult = withContext(Dispatchers.IO) {
+        val normalized = query.trim().lowercase()
+        val safePage = page.coerceAtLeast(1)
+        val safeLimit = limit.coerceIn(5, 40)
+        val selectedLangs = MusicLanguagePreferences.current
+        val langSig = MusicLanguagePreferences.selectionSignature(selectedLangs)
+        val shouldApplyLangFilter = selectedLangs.isNotEmpty() &&
+            !MusicLanguagePreferences.queryMentionsAnyLanguage(query)
+        val feedKey = if (langSig == "all") {
+            "search:${normalized}:p${safePage}"
+        } else {
+            "search:${normalized}:lang_${langSig}:p${safePage}"
+        }
+        val netStatus = AdaptiveNetworkManager.currentStatus
+        val cachedEntity = runCatching { cachedFeedDao.getFeed(feedKey) }.getOrNull()
+        val cachedSongs = cachedEntity?.let { parseSongsJson(it.songsJson) }.orEmpty()
+
+        // Completely offline: serve Room cached search results or local library matches immediately
+        if (!netStatus.isConnected || netStatus.tier == NetworkTier.OFFLINE) {
+            if (cachedSongs.isNotEmpty()) {
+                return@withContext PagedSearchResult(
+                    songs = cachedSongs,
+                    page = safePage,
+                    hasMore = cachedEntity?.hasMore == true,
+                    fromCache = true
+                )
+            }
+            val localMatches = if (safePage == 1) {
+                val rawLocal = findLocalLibraryMatches(query)
+                if (shouldApplyLangFilter) {
+                    val strictLocal = MusicLanguagePreferences.filterSongs(rawLocal, selectedLangs, allowUnknownFallback = false)
+                    strictLocal.ifEmpty { rawLocal }
+                } else {
+                    rawLocal
+                }
+            } else emptyList()
+            return@withContext PagedSearchResult(
+                songs = localMatches,
+                page = safePage,
+                hasMore = false,
+                fromCache = true
+            )
+        }
+
+        // Fresh short-lived search cache hit (15 mins) avoids duplicate searches on rapid re-typing
+        if (cachedEntity != null && cachedSongs.isNotEmpty() &&
+            (System.currentTimeMillis() - cachedEntity.updatedAt) < 15L * 60L * 1000L
+        ) {
+            return@withContext PagedSearchResult(
+                songs = cachedSongs,
+                page = safePage,
+                hasMore = cachedEntity.hasMore,
+                fromCache = true
+            )
+        }
+
         try {
-            // Priority 1: Direct JioSaavn API with decrypted high-speed 320kbps CDN audio
-            val directSongs = JioSaavnDirectEngine.searchSongs(query, moodTag)
+            val directSongs = JioSaavnDirectEngine.searchSongs(
+                query = query,
+                moodTag = moodTag,
+                limit = safeLimit,
+                page = safePage
+            )
             if (directSongs.isNotEmpty()) {
-                return@withContext directSongs
+                val finalSongs = if (shouldApplyLangFilter) {
+                    var pool = directSongs
+                    var strict = MusicLanguagePreferences.filterSongs(pool, selectedLangs, allowUnknownFallback = false)
+                    if (strict.size < 5 && safePage == 1) {
+                        val extra = mutableListOf<Song>()
+                        for (opt in MusicLanguagePreferences.selectedOptions(selectedLangs).take(2)) {
+                            runCatching {
+                                extra.addAll(
+                                    JioSaavnDirectEngine.searchSongs(
+                                        query = "$query ${opt.displayName}",
+                                        moodTag = moodTag,
+                                        limit = safeLimit,
+                                        page = 1
+                                    )
+                                )
+                            }
+                        }
+                        if (extra.isNotEmpty()) {
+                            pool = (pool + extra).distinctBy { it.id }
+                            strict = MusicLanguagePreferences.filterSongs(pool, selectedLangs, allowUnknownFallback = false)
+                        }
+                    }
+                    strict.ifEmpty { directSongs }
+                } else {
+                    directSongs
+                }
+                val hasMore = directSongs.size >= (safeLimit - 2).coerceAtLeast(5)
+                runCatching {
+                    cachedFeedDao.upsertFeed(
+                        CachedFeedEntity(
+                            feedKey = feedKey,
+                            category = "search",
+                            songsJson = serializeSongsJson(finalSongs),
+                            page = safePage,
+                            hasMore = hasMore,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+                return@withContext PagedSearchResult(
+                    songs = finalSongs,
+                    page = safePage,
+                    hasMore = hasMore,
+                    fromCache = false
+                )
             }
         } catch (e: Exception) {
             android.util.Log.e("MusicRepository", "JioSaavnDirectEngine search error: ${e.message}")
         }
 
         try {
-            // Priority 2: Secondary NetworkClient proxy
-            val response = NetworkClient.apiService.searchSongs(query)
+            val response = NetworkClient.apiService.searchSongs(query, page = safePage, limit = safeLimit)
             val songs = response.data?.results?.map { dto ->
                 NetworkClient.mapSongDtoToDomain(dto, moodTag)
             } ?: emptyList()
 
-            if (songs.isNotEmpty()) return@withContext songs
+            if (songs.isNotEmpty()) {
+                val finalSongs = if (shouldApplyLangFilter) {
+                    MusicLanguagePreferences.filterSongs(songs, selectedLangs, allowUnknownFallback = false)
+                        .ifEmpty { songs }
+                } else {
+                    songs
+                }
+                val hasMore = songs.size >= (safeLimit - 2).coerceAtLeast(5)
+                runCatching {
+                    cachedFeedDao.upsertFeed(
+                        CachedFeedEntity(
+                            feedKey = feedKey,
+                            category = "search",
+                            songsJson = serializeSongsJson(finalSongs),
+                            page = safePage,
+                            hasMore = hasMore,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+                return@withContext PagedSearchResult(
+                    songs = finalSongs,
+                    page = safePage,
+                    hasMore = hasMore,
+                    fromCache = false
+                )
+            }
         } catch (_: Exception) {}
 
-        fallbackSearch(query)
+        // Preserve stale cached results if live request failed
+        if (cachedSongs.isNotEmpty()) {
+            return@withContext PagedSearchResult(
+                songs = cachedSongs,
+                page = safePage,
+                hasMore = cachedEntity?.hasMore == true,
+                fromCache = true
+            )
+        }
+
+        val fallback = if (safePage == 1) fallbackSearch(query) else emptyList()
+        PagedSearchResult(songs = fallback, page = safePage, hasMore = false, fromCache = false)
     }
 
-    data class CuratedPlaylist(
-        val id: String,
-        val title: String,
-        val subtitle: String,
-        val coverUrl: String,
-        val songCount: Int,
-        val keywords: List<String>
-    )
-
-    private val curatedPlaylists = listOf(
-        CuratedPlaylist(
-            id = "spotify_37i9dQZF1DX5q67ZpWyRrZ",
-            title = "Indie India",
-            subtitle = "The best of the Indian indie scene • 75 songs",
-            coverUrl = "https://image-cdn-fa.spotifycdn.com/image/ab67706f00000002656f14776fbb39aa2ae900f0",
-            songCount = 75,
-            keywords = listOf("indie", "india", "indie india", "hindi indie", "prateek kuhad", "anuv jain")
-        ),
-        CuratedPlaylist(
-            id = "spotify_37i9dQZF1DX0XUfTFmNBRM",
-            title = "Bollywood Butter",
-            subtitle = "Finest modern Bollywood hits • 50 songs",
-            coverUrl = "https://i.scdn.co/image/ab67706f00000002f90a980757a3e4307ef19688",
-            songCount = 50,
-            keywords = listOf("bollywood", "butter", "hindi", "arijit", "top bollywood")
-        ),
-        CuratedPlaylist(
-            id = "spotify_37i9dQZF1DXcBWIGoYBM5M",
-            title = "Today's Top Hits",
-            subtitle = "Hottest tracks worldwide • 50 songs",
-            coverUrl = "https://i.scdn.co/image/ab67706f000000029bb644264627d33e5c9a4185",
-            songCount = 50,
-            keywords = listOf("top hits", "today", "global", "english", "pop")
-        ),
-        CuratedPlaylist(
-            id = "spotify_37i9dQZF1DXdLEN7aqioXM",
-            title = "Chill Lofi Beats",
-            subtitle = "Beats to relax, study, and vibe to • 60 songs",
-            coverUrl = "https://i.scdn.co/image/ab67706f00000002bca487b3370f80b2a8d5f308",
-            songCount = 60,
-            keywords = listOf("lofi", "chill", "lo-fi", "study", "relax")
-        ),
-        CuratedPlaylist(
-            id = "spotify_37i9dQZF1DX5cZuAHLNjGz",
-            title = "Punjabi 101",
-            subtitle = "Essential Punjabi chartbusters • 50 songs",
-            coverUrl = "https://i.scdn.co/image/ab67706f000000024f2b9637c35ae97d91788267",
-            songCount = 50,
-            keywords = listOf("punjabi", "punjabi 101", "bhangra", "diljit", "sidhu")
-        ),
-        CuratedPlaylist(
-            id = "spotify_37i9dQZF1DX4WYpdgoIcn6",
-            title = "I-Pop Superhits",
-            subtitle = "Biggest Indian Pop songs • 50 songs",
-            coverUrl = "https://i.scdn.co/image/ab67706f00000002c918ef8f8eb04a7541662589",
-            songCount = 50,
-            keywords = listOf("ipop", "i-pop", "pop", "indian pop", "darshan raval")
-        ),
-        CuratedPlaylist(
-            id = "spotify_37i9dQZF1DX6MVGQ4S8ZtC",
-            title = "Bollywood Romance",
-            subtitle = "Soulful love melodies • 50 songs",
-            coverUrl = "https://i.scdn.co/image/ab67706f00000002b80456209214df9275cb1a5e",
-            songCount = 50,
-            keywords = listOf("romance", "romantic", "love", "bollywood romance", "soulful")
-        ),
-        CuratedPlaylist(
-            id = "spotify_37i9dQZEVXbMDoHDwVN2tF",
-            title = "Global Top 50",
-            subtitle = "Most played songs around the world • 50 songs",
-            coverUrl = "https://i.scdn.co/image/ab67706f00000002a24c58cf3e20d2d3e9c9c34a",
-            songCount = 50,
-            keywords = listOf("global", "top 50", "charts", "trending")
-        ),
-        CuratedPlaylist(
-            id = "spotify_37i9dQZF1DX76Wlfdnj7AP",
-            title = "Workout Energy",
-            subtitle = "Beast mode pump up music • 50 songs",
-            coverUrl = "https://i.scdn.co/image/ab67706f000000025f385c7d0d0fbb3298a0c20a",
-            songCount = 50,
-            keywords = listOf("workout", "gym", "energy", "fitness", "motivation")
-        ),
-        CuratedPlaylist(
-            id = "spotify_37i9dQZF1DX3O7zMhH00lP",
-            title = "Desi Hip Hop",
-            subtitle = "South Asian hip hop & underground rap • 50 songs",
-            coverUrl = "https://i.scdn.co/image/ab67706f0000000253f937cb68e146eb20199e43",
-            songCount = 50,
-            keywords = listOf("desi hip hop", "rap", "hip hop", "emiway", "divine", "seedhe maut", "krsna")
-        ),
-        CuratedPlaylist(
-            id = "spotify_37i9dQZF1DX14qpQjK0v2E",
-            title = "Tollywood Top 50",
-            subtitle = "Telugu chartbusters • 50 songs",
-            coverUrl = "https://i.scdn.co/image/ab67706f000000027f3b89fa5a9ebf5aa7c90b82",
-            songCount = 50,
-            keywords = listOf("tollywood", "telugu", "top telugu", "anirudh", "dsp")
-        ),
-        CuratedPlaylist(
-            id = "spotify_37i9dQZF1DX1i3hvzJpcNu",
-            title = "Kollywood Top 50",
-            subtitle = "Tamil chartbusters • 50 songs",
-            coverUrl = "https://i.scdn.co/image/ab67706f0000000201d4a9ec0fefc6cfbf456bf1",
-            songCount = 50,
-            keywords = listOf("kollywood", "tamil", "top tamil", "anirudh", "ar rahman")
-        ),
-        CuratedPlaylist(
-            id = "spotify_37i9dQZF1DX5Ejj0EkURtP",
-            title = "All Out 2010s",
-            subtitle = "The biggest hits of the decade • 75 songs",
-            coverUrl = "https://i.scdn.co/image/ab67706f0000000236a28ff7227e7d6cfec390be",
-            songCount = 75,
-            keywords = listOf("2010s", "decade", "nostalgia", "throwback")
-        ),
-        CuratedPlaylist(
-            id = "spotify_37i9dQZF1DX4o1oenSJRJd",
-            title = "All Out 2000s",
-            subtitle = "Defining tracks of the 2000s • 75 songs",
-            coverUrl = "https://i.scdn.co/image/ab67706f00000002e20b327b0365779c1186e246",
-            songCount = 75,
-            keywords = listOf("2000s", "throwback", "retro", "nostalgia")
-        )
-    )
+    private suspend fun findLocalLibraryMatches(query: String): List<Song> {
+        val q = query.trim()
+        if (q.isBlank()) return emptyList()
+        val favs = runCatching { songDao.getFavoritesSync().map { it.toSong() } }.getOrDefault(emptyList())
+        val dls = runCatching { songDao.getDownloadsSync().map { it.toSong() } }.getOrDefault(emptyList())
+        val recents = runCatching { songDao.getRecentlyPlayedSync().map { it.toSong() } }.getOrDefault(emptyList())
+        val plSongs = runCatching { playlistDao.getAllPlaylistsSync().flatMap { parseSongsJson(it.songsJson) } }.getOrDefault(emptyList())
+        return (dls + favs + recents + plSongs)
+            .distinctBy { it.id }
+            .filter {
+                it.title.contains(q, ignoreCase = true) ||
+                    it.artist.contains(q, ignoreCase = true) ||
+                    it.album.contains(q, ignoreCase = true)
+            }
+            .take(25)
+    }
 
     suspend fun searchPlaylists(query: String): List<Playlist> = withContext(Dispatchers.IO) {
+        val q = query.trim()
+        if (q.isBlank()) return@withContext emptyList()
+
         val combinedResults = mutableListOf<Playlist>()
         val seenIds = mutableSetOf<String>()
 
-        // 1. Primary Priority: Spotify Search Engine (returns authentic Spotify editorial & smart mix playlists)
+        // 0. Local User & Imported Playlists + Presets (instant match even offline)
+        try {
+            val userPlaylists = getUserPlaylistsSync().filter {
+                it.title.contains(q, ignoreCase = true) || it.subtitle.contains(q, ignoreCase = true)
+            }
+            for (p in userPlaylists) {
+                if (seenIds.add(p.id)) combinedResults.add(p)
+            }
+            val presetMatches = PresetCatalog.PRESET_PLAYLISTS.filter {
+                it.title.contains(q, ignoreCase = true) || it.subtitle.contains(q, ignoreCase = true)
+            }
+            for (p in presetMatches) {
+                if (seenIds.add(p.id)) combinedResults.add(p)
+            }
+        } catch (_: Exception) {}
+
+        // 1. Primary Priority: Spotify Search Engine (in-memory catalog + smart mix, ultra-fast & works offline)
         try {
             val spotifyResults = SpotifySearchEngine.searchSpotifyPlaylists(query)
             for (p in spotifyResults) {
@@ -469,6 +846,12 @@ class MusicRepository(
             }
         } catch (e: Exception) {
             android.util.Log.e("MusicRepository", "SpotifySearchEngine search failed: ${e.message}")
+        }
+
+        // If offline, return local & in-memory matches immediately without network requests
+        val netStatus = AdaptiveNetworkManager.currentStatus
+        if (!netStatus.isConnected || netStatus.tier == NetworkTier.OFFLINE) {
+            return@withContext combinedResults
         }
 
         // 2. Direct JioSaavn Playlists
@@ -494,6 +877,23 @@ class MusicRepository(
             } catch (_: Exception) {}
         }
 
+        val selectedLangs = MusicLanguagePreferences.current
+        if (selectedLangs.isNotEmpty() && !MusicLanguagePreferences.queryMentionsAnyLanguage(query)) {
+            val selectedOpts = MusicLanguagePreferences.selectedOptions(selectedLangs)
+            combinedResults.sortByDescending { pl ->
+                val text = "${pl.title} ${pl.subtitle} ${pl.description}".lowercase()
+                val songLangMatch = pl.songs.any { MusicLanguagePreferences.matchesSong(it, selectedLangs, allowUnknown = false) }
+                val metaLangMatch = selectedOpts.any { opt ->
+                    text.contains(opt.id) || text.contains(opt.displayName.lowercase())
+                }
+                when {
+                    songLangMatch -> 2
+                    metaLangMatch -> 1
+                    else -> 0
+                }
+            }
+        }
+
         combinedResults
     }
 
@@ -501,7 +901,9 @@ class MusicRepository(
         // Check user/imported playlists first
         val userPlaylist = playlistDao.getPlaylistById(playlistId)
         if (userPlaylist != null) {
-            val songs = parseSongsJson(userPlaylist.songsJson)
+            val downloadsById = runCatching { songDao.getDownloadsSync().associateBy { it.id } }.getOrDefault(emptyMap())
+            val favoriteIds = runCatching { songDao.getFavoritesSync().map { it.id }.toSet() }.getOrDefault(emptySet())
+            val songs = enrichSongsWithLocalState(parseSongsJson(userPlaylist.songsJson), downloadsById, favoriteIds)
             return@withContext Playlist(
                 id = userPlaylist.id,
                 title = userPlaylist.title,
@@ -512,9 +914,35 @@ class MusicRepository(
             )
         }
 
+        // Check shared admin/community playlists
+        val shared = sharedPlaylistsState.value.find { it.id == playlistId }
+        if (shared != null) {
+            val downloadsById = runCatching { songDao.getDownloadsSync().associateBy { it.id } }.getOrDefault(emptyMap())
+            val favoriteIds = runCatching { songDao.getFavoritesSync().map { it.id }.toSet() }.getOrDefault(emptySet())
+            return@withContext shared.copy(
+                songs = enrichSongsWithLocalState(shared.songs, downloadsById, favoriteIds)
+            )
+        }
+
         // Check preset playlists
         val preset = PresetCatalog.PRESET_PLAYLISTS.find { it.id == playlistId }
         if (preset != null) return@withContext preset
+
+        // If it's a Spotify smart mix ID, resolve it via importSmartMixPlaylist
+        if (playlistId.startsWith("spotify_smart_")) {
+            val queryStr = try {
+                java.net.URLDecoder.decode(playlistId.removePrefix("spotify_smart_"), "UTF-8")
+            } catch (_: Exception) {
+                playlistId.removePrefix("spotify_smart_")
+            }
+            val title = "$queryStr (Spotify Mix)"
+            val thematicCover = SpotifySearchEngine.SPOTIFY_CATALOG.find { it.keywords.contains(queryStr.lowercase()) }?.coverUrl ?: ""
+            try {
+                return@withContext importSmartMixPlaylist(queryStr, title, thematicCover)
+            } catch (e: Exception) {
+                android.util.Log.e("MusicRepository", "Failed to resolve Spotify smart mix $queryStr: ${e.message}")
+            }
+        }
 
         // If it's a Spotify playlist ID, resolve it via SpotifyImporter!
         val isSpotifyId = playlistId.startsWith("spotify_") ||
@@ -677,7 +1105,7 @@ class MusicRepository(
             isSpotifyImport = true
         )
         playlistDao.insertPlaylist(entity)
-        firestoreSyncManager?.savePlaylist(entity)
+        syncPlaylistWithDeltaQueue(entity)
 
         _importStatus.value = PlaylistImportStatus(
             isImporting = false,
@@ -739,7 +1167,7 @@ class MusicRepository(
             isSpotifyImport = true
         )
         playlistDao.insertPlaylist(entity)
-        firestoreSyncManager?.savePlaylist(entity)
+        syncPlaylistWithDeltaQueue(entity)
         _importStatus.value = PlaylistImportStatus(
             isImporting = false,
             playlistName = imported.title,
@@ -800,7 +1228,7 @@ class MusicRepository(
             isSpotifyImport = true
         )
         playlistDao.insertPlaylist(entity)
-        firestoreSyncManager?.savePlaylist(entity)
+        syncPlaylistWithDeltaQueue(entity)
 
         _importStatus.value = PlaylistImportStatus(
             isImporting = false,
@@ -825,7 +1253,7 @@ class MusicRepository(
             isSpotifyImport = false
         )
         playlistDao.insertPlaylist(entity)
-        firestoreSyncManager?.savePlaylist(entity)
+        syncPlaylistWithDeltaQueue(entity)
         Playlist(
             id = id,
             title = title,
@@ -850,7 +1278,7 @@ class MusicRepository(
             description = trimmedDesc
         )
         playlistDao.insertPlaylist(updated)
-        firestoreSyncManager?.savePlaylist(updated)
+        syncPlaylistWithDeltaQueue(updated)
         Playlist(
             id = updated.id,
             title = updated.title,
@@ -878,7 +1306,7 @@ class MusicRepository(
             songsJson = serializeSongsJson(currentSongs)
         )
         playlistDao.insertPlaylist(updated)
-        firestoreSyncManager?.savePlaylist(updated)
+        syncPlaylistWithDeltaQueue(updated)
         Playlist(
             id = updated.id,
             title = updated.title,
@@ -899,7 +1327,7 @@ class MusicRepository(
             songsJson = serializeSongsJson(currentSongs)
         )
         playlistDao.insertPlaylist(updated)
-        firestoreSyncManager?.savePlaylist(updated)
+        syncPlaylistWithDeltaQueue(updated)
         Playlist(
             id = updated.id,
             title = updated.title,
@@ -912,7 +1340,20 @@ class MusicRepository(
 
     suspend fun deletePlaylist(playlistId: String) = withContext(Dispatchers.IO) {
         playlistDao.deletePlaylist(playlistId)
-        firestoreSyncManager?.deletePlaylist(playlistId)
+        val synced = firestoreSyncManager?.deletePlaylist(playlistId) ?: true
+        if (!synced) {
+            enqueueDeltaMutation(
+                entityKey = "playlist:$playlistId",
+                entityType = "playlist_delete",
+                payloadJson = JSONObject().put("id", playlistId).toString()
+            )
+        } else {
+            runCatching { cachedFeedDao.deleteMutation("playlist:$playlistId") }
+        }
+        if (AuthManager.isCurrentUserAdmin(context)) {
+            runCatching { firestoreSyncManager?.deleteSharedPlaylist(playlistId) }
+        }
+        com.example.service.SpringMediaLibraryService.instance?.notifyLibraryChanged()
     }
 
     suspend fun toggleFavorite(song: Song): Boolean = withContext(Dispatchers.IO) {
@@ -926,13 +1367,106 @@ class MusicRepository(
                 SavedSongEntity.fromSong(song, isFavorite = newFav)
             )
         }
-        firestoreSyncManager?.syncLikedSong(song, newFav)
+        val synced = firestoreSyncManager?.syncLikedSong(song, newFav) ?: true
+        if (!synced) {
+            enqueueDeltaMutation(
+                entityKey = "liked:${song.id}",
+                entityType = if (newFav) "liked_upsert" else "liked_delete",
+                payloadJson = JSONObject().apply {
+                    put("id", song.id)
+                    put("title", song.title)
+                    put("artist", song.artist)
+                    put("album", song.album)
+                    put("coverUrl", song.coverUrl)
+                    put("audioUrl", song.audioUrl)
+                    put("durationMs", song.durationMs)
+                    put("mood", song.mood)
+                }.toString()
+            )
+        } else {
+            runCatching { cachedFeedDao.deleteMutation("liked:${song.id}") }
+        }
         if (newFav) {
             try {
                 recommendationEngine.recordFeedback(song, FeedbackType.LIKE)
             } catch (_: Exception) {}
         }
+        com.example.service.SpringMediaLibraryService.instance?.let { svc ->
+            svc.refreshCustomLayout()
+            svc.notifyLibraryChanged()
+        }
         newFav
+    }
+
+    suspend fun isFavorite(songId: String): Boolean = withContext(Dispatchers.IO) {
+        if (songId.isBlank()) return@withContext false
+        songDao.getSongById(songId)?.isFavorite == true
+    }
+
+    suspend fun saveSharedPlaylistToLibrary(playlist: Playlist): Boolean = withContext(Dispatchers.IO) {
+        val entity = UserPlaylistEntity(
+            id = playlist.id,
+            title = playlist.title,
+            description = playlist.description.ifBlank { playlist.subtitle },
+            coverUrl = playlist.coverUrl,
+            songCount = playlist.songs.size.coerceAtLeast(playlist.songCount),
+            songsJson = serializeSongsJson(playlist.songs),
+            isSpotifyImport = playlist.id.startsWith("spotify_") || playlist.id.startsWith("spring_")
+        )
+        playlistDao.insertPlaylist(entity)
+        syncPlaylistWithDeltaQueue(entity, publishToHomeIfAdmin = false)
+        true
+    }
+
+    suspend fun publishAllUserPlaylistsToHome(): Int = withContext(Dispatchers.IO) {
+        if (!AuthManager.isCurrentUserAdmin(context)) return@withContext 0
+        val allPlaylists = playlistDao.getAllPlaylistsSync()
+        var published = 0
+        for (entity in allPlaylists) {
+            if (firestoreSyncManager?.publishSharedPlaylist(entity) == true) {
+                published++
+            }
+        }
+        published
+    }
+
+    private suspend fun syncPlaylistWithDeltaQueue(
+        entity: UserPlaylistEntity,
+        publishToHomeIfAdmin: Boolean = true
+    ) {
+        val synced = firestoreSyncManager?.savePlaylist(entity) ?: true
+        val key = "playlist:${entity.id}"
+        if (!synced) {
+            enqueueDeltaMutation(
+                entityKey = key,
+                entityType = "playlist_upsert",
+                payloadJson = JSONObject().put("id", entity.id).toString()
+            )
+        } else {
+            runCatching { cachedFeedDao.deleteMutation(key) }
+        }
+        if (publishToHomeIfAdmin && AuthManager.isCurrentUserAdmin(context)) {
+            runCatching { firestoreSyncManager?.publishSharedPlaylist(entity) }
+        }
+        com.example.service.SpringMediaLibraryService.instance?.notifyLibraryChanged()
+    }
+
+    private suspend fun enqueueDeltaMutation(entityKey: String, entityType: String, payloadJson: String) {
+        runCatching {
+            cachedFeedDao.enqueueMutation(
+                PendingSyncMutationEntity(
+                    entityKey = entityKey,
+                    entityType = entityType,
+                    payloadJson = payloadJson,
+                    dirtyAt = System.currentTimeMillis()
+                )
+            )
+            DeltaSyncScheduler.enqueueImmediateDeltaSync(context)
+        }
+    }
+
+    suspend fun isSongAvailableOffline(song: Song): Boolean = withContext(Dispatchers.IO) {
+        MediaCacheManager.isSongPlayableOffline(context, song)
     }
 
 
@@ -955,6 +1489,98 @@ class MusicRepository(
         } else {
             false
         }
+    }
+
+    suspend fun importLocalAudioFiles(uris: List<Uri>): List<Song> = withContext(Dispatchers.IO) {
+        if (uris.isEmpty()) return@withContext emptyList()
+        val downloadsDir = java.io.File(context.filesDir, "downloads").apply {
+            if (!exists()) mkdirs()
+        }
+        val coversDir = java.io.File(context.filesDir, "imported_covers").apply {
+            if (!exists()) mkdirs()
+        }
+        val importedSongs = mutableListOf<Song>()
+
+        for (uri in uris) {
+            try {
+                var displayName = "Imported Song"
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) {
+                            displayName = cursor.getString(idx) ?: displayName
+                        }
+                    }
+                }
+                val ext = displayName.substringAfterLast('.', "").lowercase().takeIf {
+                    it in setOf("mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "alac")
+                } ?: "mp3"
+                val baseTitle = displayName.substringBeforeLast('.').ifBlank { "Imported Song" }
+                val uniqueId = "local_${System.currentTimeMillis()}_${uri.toString().hashCode().toUInt()}"
+                val safeFile = java.io.File(downloadsDir, "${uniqueId}.$ext")
+
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    java.io.FileOutputStream(safeFile).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                if (!safeFile.exists() || safeFile.length() == 0L) continue
+
+                var title = baseTitle
+                var artist = "Local Audio"
+                var album = "Imported Music"
+                var durationMs = 0L
+                var coverUriString = ""
+
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(safeFile.absolutePath)
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                        ?.trim()?.takeIf { it.isNotBlank() }?.let { title = it }
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                        ?.trim()?.takeIf { it.isNotBlank() }?.let { artist = it }
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
+                        ?.trim()?.takeIf { it.isNotBlank() }?.let { album = it }
+                    durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+
+                    val embeddedArt = retriever.embeddedPicture
+                    if (embeddedArt != null && embeddedArt.isNotEmpty()) {
+                        val coverFile = java.io.File(coversDir, "${uniqueId}.jpg")
+                        java.io.FileOutputStream(coverFile).use { it.write(embeddedArt) }
+                        coverUriString = Uri.fromFile(coverFile).toString()
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    runCatching { retriever.release() }
+                }
+
+                val song = Song(
+                    id = uniqueId,
+                    title = title,
+                    artist = artist,
+                    album = album,
+                    coverUrl = coverUriString,
+                    audioUrl = Uri.fromFile(safeFile).toString(),
+                    durationMs = durationMs,
+                    mood = "Local",
+                    sourceEngine = "local",
+                    isDownloaded = true,
+                    localFilePath = safeFile.absolutePath
+                )
+                songDao.upsertSong(
+                    SavedSongEntity.fromSong(
+                        song,
+                        isDownloaded = true,
+                        localFilePath = safeFile.absolutePath
+                    )
+                )
+                importedSongs.add(song)
+            } catch (e: Exception) {
+                android.util.Log.w("MusicRepository", "Failed to import local audio $uri: ${e.message}")
+            }
+        }
+        importedSongs
     }
 
     suspend fun deleteDownload(song: Song): Boolean = withContext(Dispatchers.IO) {
@@ -1056,6 +1682,25 @@ class MusicRepository(
         )
     }
 
+    private fun enrichSongsWithLocalState(
+        songs: List<Song>,
+        downloadsById: Map<String, SavedSongEntity>,
+        favoriteIds: Set<String>
+    ): List<Song> {
+        if (songs.isEmpty()) return songs
+        return songs.map { s ->
+            val dl = downloadsById[s.id]
+            val isFav = s.isFavorite || favoriteIds.contains(s.id)
+            if (dl != null && dl.isDownloaded && !dl.localFilePath.isNullOrBlank()) {
+                s.copy(isFavorite = isFav, isDownloaded = true, localFilePath = dl.localFilePath)
+            } else if (isFav != s.isFavorite) {
+                s.copy(isFavorite = isFav)
+            } else {
+                s
+            }
+        }
+    }
+
     private fun serializeSongsJson(songs: List<Song>): String {
         val array = JSONArray()
         for (s in songs) {
@@ -1068,7 +1713,11 @@ class MusicRepository(
                 put("audioUrl", s.audioUrl)
                 put("durationMs", s.durationMs)
                 put("mood", s.mood)
+                if (s.language.isNotBlank()) put("language", s.language)
                 put("sourceEngine", s.sourceEngine)
+                if (!s.spotifyId.isNullOrBlank()) put("spotifyId", s.spotifyId)
+                if (s.isDownloaded) put("isDownloaded", true)
+                if (!s.localFilePath.isNullOrBlank()) put("localFilePath", s.localFilePath)
             }
             array.put(obj)
         }
@@ -1092,7 +1741,11 @@ class MusicRepository(
                         audioUrl = obj.optString("audioUrl"),
                         durationMs = obj.optLong("durationMs", 180000L),
                         mood = obj.optString("mood", "Spring"),
-                        sourceEngine = obj.optString("sourceEngine", "spring_import")
+                        language = obj.optString("language", ""),
+                        sourceEngine = obj.optString("sourceEngine", "spring_import"),
+                        spotifyId = obj.optString("spotifyId", "").takeIf { it.isNotBlank() },
+                        isDownloaded = obj.optBoolean("isDownloaded", false),
+                        localFilePath = obj.optString("localFilePath", "").takeIf { it.isNotBlank() }
                     )
                 )
             }

@@ -60,6 +60,7 @@ service cloud.firestore {
              (!('customThemePrompt' in data) || (data.customThemePrompt is string && data.customThemePrompt.size() <= 500)) &&
              (!('primaryColorHex' in data) || (data.primaryColorHex is string && data.primaryColorHex.size() <= 16)) &&
              (!('accentColorHex' in data) || (data.accentColorHex is string && data.accentColorHex.size() <= 16)) &&
+             (!('preferredLanguages' in data) || (data.preferredLanguages is list && data.preferredLanguages.size() <= 20)) &&
              (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
     }
 
@@ -116,6 +117,27 @@ service cloud.firestore {
     match /app_updates/{updateId} {
       allow read: if true;
       allow create, update: if isValidAppUpdate(request.resource.data);
+      allow delete: if true;
+    }
+
+    function isValidSharedPlaylist(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
+             (!('description' in data) || (data.description is string && data.description.size() <= 1000)) &&
+             (!('coverUrl' in data) || (data.coverUrl is string && data.coverUrl.size() <= 1000)) &&
+             (!('songCount' in data) || data.songCount is int) &&
+             (!('songsJson' in data) || (data.songsJson is string && data.songsJson.size() <= 500000)) &&
+             (!('isSpotifyImport' in data) || data.isSpotifyImport is bool) &&
+             (!('publishedByAdmin' in data) || data.publishedByAdmin is bool) &&
+             (!('curatorName' in data) || (data.curatorName is string && data.curatorName.size() <= 100)) &&
+             (!('curatorEmail' in data) || (data.curatorEmail is string && data.curatorEmail.size() <= 200)) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    // Admin/Community playlists visible on Home tab for all users
+    match /shared_playlists/{playlistId} {
+      allow read: if true;
+      allow create, update: if isValidId(playlistId) && isValidSharedPlaylist(request.resource.data);
       allow delete: if true;
     }
   }

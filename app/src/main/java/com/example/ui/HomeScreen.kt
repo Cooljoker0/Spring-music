@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,14 +24,14 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Album
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.QueuePlayNext
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -40,7 +39,6 @@ import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
@@ -58,7 +56,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -66,9 +63,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.example.SpringApplication
 import com.example.auth.AuthManager
+import com.example.core.perf.MusicLanguagePreferences
 import com.example.data.model.MoodCategory
 import com.example.data.model.Playlist
 import com.example.data.model.Song
@@ -84,6 +81,7 @@ import com.example.ui.components.RecommendationCard
 import com.example.ui.components.RecommendationCarousel
 import com.example.ui.components.RecommendationLoadingSkeleton
 import com.example.ui.components.SpotifyMediaCard
+import com.example.ui.components.SpringArtworkImage
 import com.example.ui.components.adaptiveBackdropBlur
 import com.example.ui.components.bouncyClick
 import com.example.ui.theme.DarkGlassOpaque
@@ -162,6 +160,8 @@ fun HomeScreen(
     val updateAvailable by AppUpdateManager.updateAvailable.collectAsState()
     val updateStatusMsg by AppUpdateManager.statusMessage.collectAsState()
     val importStatus by repository.importStatus.collectAsState()
+    val sharedPlaylists by repository.sharedPlaylistsState.collectAsState(initial = emptyList())
+    val selectedLanguages by MusicLanguagePreferences.selectedLanguages.collectAsState()
 
     var activeFilter by remember { mutableStateOf(HomeRecFilter.ALL) }
     var showNotificationsSheet by remember { mutableStateOf(false) }
@@ -201,13 +201,19 @@ fun HomeScreen(
         }
     }
 
-    val recentlyPlayedTracks = remember(recentlyPlayed, favorites, recommendationsState.sections) {
+    val recentlyPlayedTracks = remember(recentlyPlayed, favorites, recommendationsState.sections, selectedLanguages) {
         val combined = LinkedHashMap<String, Song>()
         recentlyPlayed.forEach { combined.putIfAbsent(it.id, it) }
         if (combined.size < 4) {
             favorites.forEach { combined.putIfAbsent(it.id, it) }
         }
-        combined.values.take(6)
+        val list = combined.values.toList()
+        if (selectedLanguages.isEmpty()) {
+            list.take(6)
+        } else {
+            val langFiltered = MusicLanguagePreferences.filterSongs(list, selectedLanguages, allowUnknownFallback = false)
+            (langFiltered + list).distinctBy { it.id }.take(6)
+        }
     }
 
     val featuredSong = remember(currentSong, recommendationsState.discoverWeekly, recommendationsState.sections, topCharts) {
@@ -246,7 +252,7 @@ fun HomeScreen(
             .take(10)
     }
 
-    val popularArtists = remember(recommendationsState.sections, topCharts, recentlyPlayed) {
+    val popularArtists = remember(recommendationsState.sections, topCharts, recentlyPlayed, selectedLanguages) {
         val fallbackImages = mapOf(
             "arijit singh" to "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=400&auto=format&fit=crop&q=80",
             "the weeknd" to "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=400&auto=format&fit=crop&q=80",
@@ -255,8 +261,22 @@ fun HomeScreen(
             "billie eilish" to "https://images.unsplash.com/photo-1508700115892-45ecd05ae2ad?w=400&auto=format&fit=crop&q=80",
             "taylor swift" to "https://images.unsplash.com/photo-1511379938547-c1f69419868d?w=400&auto=format&fit=crop&q=80"
         )
+        val artistLangs = mapOf(
+            "arijit singh" to "hindi",
+            "the weeknd" to "english",
+            "pritam" to "hindi",
+            "diljit dosanjh" to "punjabi",
+            "billie eilish" to "english",
+            "taylor swift" to "english"
+        )
+        val recAndChartSongs = (topCharts + recommendationsState.sections.flatMap { it.songs })
+        val recentsPool = if (selectedLanguages.isEmpty()) {
+            recentlyPlayed
+        } else {
+            MusicLanguagePreferences.filterSongs(recentlyPlayed, selectedLanguages, allowUnknownFallback = false)
+        }
         val dynamic = LinkedHashMap<String, String>()
-        (recentlyPlayed + topCharts + recommendationsState.sections.flatMap { it.songs }).forEach { song ->
+        (recAndChartSongs + recentsPool).forEach { song ->
             val primaryArtist = song.artist.split(",").firstOrNull()?.trim().orEmpty()
             if (primaryArtist.length > 2 && song.coverUrl.isNotBlank()) {
                 dynamic.putIfAbsent(primaryArtist, song.coverUrl)
@@ -266,10 +286,17 @@ fun HomeScreen(
         val defaults = listOf(
             "Arijit Singh", "The Weeknd", "Pritam", "Diljit Dosanjh", "Billie Eilish", "Taylor Swift"
         )
-        defaults.forEach { name ->
-            if (merged.none { it.first.equals(name, true) }) {
-                merged.add(name to (fallbackImages[name.lowercase()] ?: ""))
+        defaults
+            .filter { name ->
+                selectedLanguages.isEmpty() || selectedLanguages.contains(artistLangs[name.lowercase()])
             }
+            .forEach { name ->
+                if (merged.none { it.first.equals(name, true) }) {
+                    merged.add(name to (fallbackImages[name.lowercase()] ?: ""))
+                }
+            }
+        if (merged.isEmpty()) {
+            defaults.forEach { name -> merged.add(name to (fallbackImages[name.lowercase()] ?: "")) }
         }
         merged.take(10)
     }
@@ -326,6 +353,20 @@ fun HomeScreen(
                                 )
                             }
 
+                            IconButton(
+                                onClick = onOpenImport,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("btn_home_import")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
+                                    contentDescription = "Import Songs & Playlists",
+                                    tint = SoftWhite,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+
                             Box(modifier = Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                                 IconButton(
                                     onClick = { showNotificationsSheet = true },
@@ -370,11 +411,11 @@ fun HomeScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     if (currentUser != null && !currentUser?.photoUrl?.toString().isNullOrBlank()) {
-                                        AsyncImage(
-                                            model = currentUser?.photoUrl.toString(),
+                                        SpringArtworkImage(
+                                            url = currentUser?.photoUrl.toString(),
                                             contentDescription = "Profile",
-                                            modifier = Modifier.fillMaxSize(),
-                                            contentScale = ContentScale.Crop
+                                            sizeDp = 36,
+                                            modifier = Modifier.fillMaxSize()
                                         )
                                     } else if (currentUser != null) {
                                         val initial = (currentUser?.displayName?.takeIf { it.isNotBlank() } ?: currentUser?.email)
@@ -454,6 +495,30 @@ fun HomeScreen(
                             )
                         }
                     }
+                    item(key = "home_language_pill") {
+                        LiquidGlassPill(
+                            isActive = selectedLanguages.isNotEmpty(),
+                            onClick = onOpenSettings,
+                            modifier = Modifier.testTag("btn_home_languages")
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.Language,
+                                    contentDescription = "Music Languages",
+                                    tint = if (selectedLanguages.isNotEmpty()) MidnightBlack else Silver,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = MusicLanguagePreferences.formatSelectionSummary(selectedLanguages),
+                                    color = if (selectedLanguages.isNotEmpty()) MidnightBlack else SoftWhite,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selectedLanguages.isNotEmpty()) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -492,13 +557,14 @@ fun HomeScreen(
                     ) {
                         Box(modifier = Modifier.fillMaxWidth()) {
                             if (heroCover.isNotBlank()) {
-                                AsyncImage(
-                                    model = heroCover,
+                                SpringArtworkImage(
+                                    url = heroCover,
                                     contentDescription = null,
+                                    sizeDp = 120,
+                                    enableThumbnailPlaceholder = false,
                                     modifier = Modifier
                                         .matchParentSize()
                                         .adaptiveBackdropBlur(30.dp),
-                                    contentScale = ContentScale.Crop,
                                     alpha = 0.34f
                                 )
                             }
@@ -530,11 +596,11 @@ fun HomeScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     if (heroCover.isNotBlank()) {
-                                        AsyncImage(
-                                            model = heroCover,
+                                        SpringArtworkImage(
+                                            url = heroCover,
                                             contentDescription = heroTitle,
-                                            modifier = Modifier.fillMaxSize(),
-                                            contentScale = ContentScale.Crop
+                                            sizeDp = 96,
+                                            modifier = Modifier.fillMaxSize()
                                         )
                                     } else {
                                         Icon(
@@ -685,11 +751,11 @@ fun HomeScreen(
                                                     contentAlignment = Alignment.Center
                                                 ) {
                                                     if (song.coverUrl.isNotBlank()) {
-                                                        AsyncImage(
-                                                            model = song.coverUrl,
+                                                        SpringArtworkImage(
+                                                            url = song.coverUrl,
                                                             contentDescription = song.title,
-                                                            modifier = Modifier.fillMaxSize(),
-                                                            contentScale = ContentScale.Crop
+                                                            sizeDp = 58,
+                                                            modifier = Modifier.fillMaxSize()
                                                         )
                                                     } else {
                                                         Icon(
@@ -814,6 +880,36 @@ fun HomeScreen(
                 }
             }
 
+            // COMMUNITY & ADMIN SHARED PLAYLISTS
+            if (sharedPlaylists.isNotEmpty() && (activeFilter == HomeRecFilter.ALL || activeFilter == HomeRecFilter.MIXES || activeFilter == HomeRecFilter.DISCOVER)) {
+                item(key = "shared_playlists_carousel", contentType = "shared_playlists") {
+                    MadeForYouCarousel(
+                        mixes = sharedPlaylists.map { pl ->
+                            com.example.data.recommendation.MadeForYouMix(
+                                id = pl.id,
+                                badgeLabel = "ADMIN",
+                                title = pl.title,
+                                subtitle = pl.subtitle.ifBlank { "Spring Admin • ${pl.songs.size} songs" },
+                                accentColorHex = 0xFF8A2BE2L,
+                                collageUrls = pl.songs.mapNotNull { it.coverUrl.takeIf { u -> u.isNotBlank() } }.distinct().take(4).ifEmpty { listOf(pl.coverUrl) },
+                                songs = pl.songs
+                            )
+                        },
+                        title = "Community & Admin Playlists",
+                        subtitle = "Curated playlists shared to everyone on Home",
+                        onOpenMix = { mix ->
+                            val pl = sharedPlaylists.find { it.id == mix.id } ?: Playlist(mix.id, mix.title, mix.subtitle, mix.subtitle, mix.collageUrls.firstOrNull() ?: "", mix.songs.size, mix.songs)
+                            onPlaylistClick(pl)
+                        },
+                        onPlayMix = { mix ->
+                            if (mix.songs.isNotEmpty()) {
+                                onSongSelected(mix.songs.first(), mix.songs)
+                            }
+                        }
+                    )
+                }
+            }
+
             // 5. TRENDING MUSIC (Editorial Ranked Strip)
             if ((activeFilter == HomeRecFilter.ALL || activeFilter == HomeRecFilter.DISCOVER) &&
                 trendingTracks.isNotEmpty()
@@ -865,11 +961,11 @@ fun HomeScreen(
                                             contentAlignment = Alignment.Center
                                         ) {
                                             if (song.coverUrl.isNotBlank()) {
-                                                AsyncImage(
-                                                    model = song.coverUrl,
+                                                SpringArtworkImage(
+                                                    url = song.coverUrl,
                                                     contentDescription = song.title,
-                                                    modifier = Modifier.fillMaxSize(),
-                                                    contentScale = ContentScale.Crop
+                                                    sizeDp = 54,
+                                                    modifier = Modifier.fillMaxSize()
                                                 )
                                             }
                                             if (isCurrent) {
@@ -982,11 +1078,11 @@ fun HomeScreen(
                                         contentAlignment = Alignment.Center
                                     ) {
                                         if (img.isNotBlank()) {
-                                            AsyncImage(
-                                                model = img,
+                                            SpringArtworkImage(
+                                                url = img,
                                                 contentDescription = name,
-                                                modifier = Modifier.fillMaxSize(),
-                                                contentScale = ContentScale.Crop
+                                                sizeDp = 76,
+                                                modifier = Modifier.fillMaxSize()
                                             )
                                         } else {
                                             Text(
@@ -1134,7 +1230,7 @@ fun HomeScreen(
                     Column(modifier = Modifier.padding(top = 28.dp)) {
                         EditorialSectionHeader(
                             title = "Recently Added Playlists",
-                            subtitle = "Your collections and Spotify imports",
+                            subtitle = "Your collections and Spotify / Amazon imports",
                             actionLabel = "Import",
                             onActionClick = onOpenImport
                         )
@@ -1163,7 +1259,7 @@ fun HomeScreen(
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.PlaylistAdd,
+                                            imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
                                             contentDescription = null,
                                             tint = SoftWhite,
                                             modifier = Modifier.size(22.dp)
@@ -1295,7 +1391,7 @@ fun HomeScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
-                            imageVector = Icons.Default.PlaylistAdd,
+                            imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
                             contentDescription = null,
                             tint = SoftWhite,
                             modifier = Modifier.size(22.dp)

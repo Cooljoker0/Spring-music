@@ -11,10 +11,14 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
+import androidx.core.graphics.createBitmap
+import androidx.core.net.toUri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
@@ -28,13 +32,22 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.session.CacheBitmapLoader
+import androidx.media3.session.CommandButton
 import androidx.media3.session.LibraryResult
+import androidx.media3.session.MediaConstants
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
 import com.example.MainActivity
 import com.example.R
 import com.example.SpringApplication
+import com.example.core.network.AdaptiveNetworkManager
+import com.example.core.network.OptimizedNetworkStack
+import com.example.core.perf.ArtworkUrlOptimizer
+import com.example.core.perf.DataSaverPreferences
+import com.example.core.perf.PerformanceMonitor
 import com.example.data.local.MediaCacheManager
 import com.example.data.model.Playlist
 import com.example.data.model.Song
@@ -47,11 +60,15 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
@@ -62,12 +79,13 @@ class SpringMediaLibraryService : MediaLibraryService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     lateinit var player: ExoPlayer
     private var mediaLibrarySession: MediaLibrarySession? = null
+    private var customLayoutJob: Job? = null
 
     // Thread-safe caches for resolving MediaItems across Android Auto / MediaBrowser IPC
     private val songCache = ConcurrentHashMap<String, Song>()
     private val songParentCache = ConcurrentHashMap<String, String>()
     private val containerSongsCache = ConcurrentHashMap<String, List<Song>>()
-    private val searchResultsCache = ConcurrentHashMap<String, List<Song>>()
+    private val searchResultsCache = ConcurrentHashMap<String, List<MediaItem>>()
 
     companion object {
         const val ROOT_ID = "spring_root"
@@ -94,13 +112,19 @@ class SpringMediaLibraryService : MediaLibraryService() {
         private const val PREFIX_ALBUM = "album_"
         private const val PREFIX_REC_SECTION = "rec_sec_"
 
-        // Android Auto MediaConstants keys (consistent across Media3 & legacy MediaBrowser)
-        private const val KEY_CONTENT_STYLE_SUPPORTED = "android.media.browse.CONTENT_STYLE_SUPPORTED"
-        private const val KEY_CONTENT_STYLE_BROWSABLE = "android.media.browse.CONTENT_STYLE_BROWSABLE_HINT"
-        private const val KEY_CONTENT_STYLE_PLAYABLE = "android.media.browse.CONTENT_STYLE_PLAYABLE_HINT"
+        // Custom Android Auto / MediaSession commands
+        const val CMD_TOGGLE_FAVORITE = "com.example.spring.ACTION_TOGGLE_FAVORITE"
+        const val CMD_START_RADIO = "com.example.spring.ACTION_START_RADIO"
+        const val CMD_TOGGLE_SHUFFLE = "com.example.spring.ACTION_TOGGLE_SHUFFLE"
+        const val CMD_TOGGLE_REPEAT = "com.example.spring.ACTION_TOGGLE_REPEAT"
+
         private const val KEY_SEARCH_SUPPORTED = "android.media.browse.SEARCH_SUPPORTED"
-        private const val CONTENT_STYLE_LIST = 1
-        private const val CONTENT_STYLE_GRID = 2
+        private const val KEY_CONTENT_STYLE_SUPPORTED = "android.media.browse.CONTENT_STYLE_SUPPORTED"
+        private const val KEY_ROOT_CHILDREN_LIMIT = "androidx.media.MediaBrowserServiceCompat.BROWSABLE_ROOT_HINTS_KEY_ROOT_CHILDREN_LIMIT"
+        private const val KEY_AUTO_ROOT_CHILDREN_LIMIT = "android.media.browse.ROOT_HINTS_KEY_ROOT_CHILDREN_LIMIT"
+        private const val RESUME_PREFS = "spring_auto_resume"
+        private const val KEY_RESUME_SNAPSHOT = "resume_snapshot_json"
+        private const val MAX_CAR_ITEMS_PER_CONTAINER = 50
 
         var instance: SpringMediaLibraryService? = null
     }
@@ -108,6 +132,7 @@ class SpringMediaLibraryService : MediaLibraryService() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        OptimizedNetworkStack.init(this)
 
         val audioAttributes = AudioAttributes.Builder()
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -128,6 +153,7 @@ class SpringMediaLibraryService : MediaLibraryService() {
 
         val trackSelector = DefaultTrackSelector(this).apply {
             parameters = buildUponParameters()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
                 .setAudioOffloadPreferences(
                     TrackSelectionParameters.AudioOffloadPreferences.Builder()
                         .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED)
@@ -138,12 +164,12 @@ class SpringMediaLibraryService : MediaLibraryService() {
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 25_000,
-                /* maxBufferMs = */ 60_000,
-                /* bufferForPlaybackMs = */ 2_000,
+                /* minBufferMs = */ 30_000,
+                /* maxBufferMs = */ 75_000,
+                /* bufferForPlaybackMs = */ 1_500,
                 /* bufferForPlaybackAfterRebufferMs = */ 3_500
             )
-            .setBackBuffer(10_000, true)
+            .setBackBuffer(15_000, true)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
@@ -159,8 +185,55 @@ class SpringMediaLibraryService : MediaLibraryService() {
         player.playbackParameters = PlaybackParameters(1.0f, 1.0f)
 
         player.addListener(object : Player.Listener {
-            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+            private var activeTrackReady = false
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                activeTrackReady = false
+                refreshCustomLayout()
+                persistPlaybackResumptionSnapshot()
+            }
+
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+                refreshCustomLayout()
+                persistPlaybackResumptionSnapshot()
+            }
+
+            override fun onRepeatModeChanged(repeatMode: Int) {
+                refreshCustomLayout()
+                persistPlaybackResumptionSnapshot()
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                when (playbackState) {
+                    Player.STATE_BUFFERING -> {
+                        if (activeTrackReady && player.playWhenReady) {
+                            PerformanceMonitor.recordRebuffer()
+                        }
+                    }
+                    Player.STATE_READY -> {
+                        if (player.playWhenReady) {
+                            activeTrackReady = true
+                            PerformanceMonitor.markAudioFirstFrameReady(player.currentMediaItem?.mediaId)
+                        }
+                        persistPlaybackResumptionSnapshot()
+                    }
+                    Player.STATE_ENDED, Player.STATE_IDLE -> {
+                        activeTrackReady = false
+                        persistPlaybackResumptionSnapshot()
+                    }
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
                 android.util.Log.e("SpringMediaService", "Player error encountered: ${error.errorCodeName} - ${error.message}", error)
+                if (!AdaptiveNetworkManager.currentStatus.isConnected) {
+                    mediaLibrarySession?.sendError(
+                        SessionError(
+                            SessionError.ERROR_IO,
+                            getString(R.string.auto_error_offline_unplayable)
+                        )
+                    )
+                }
                 val app = applicationContext as? SpringApplication
                 app?.playerManager?.onServicePlayerError(player, error)
             }
@@ -176,7 +249,8 @@ class SpringMediaLibraryService : MediaLibraryService() {
 
         mediaLibrarySession = MediaLibrarySession.Builder(this, player, SpringLibrarySessionCallback())
             .setSessionActivity(pendingIntent)
-            .setBitmapLoader(CacheBitmapLoader(VectorAwareBitmapLoader(this)))
+            .setBitmapLoader(CacheBitmapLoader(VectorAwareBitmapLoader(this, serviceScope)))
+            .setCustomLayout(buildCustomLayout(isFavorite = false, shuffleEnabled = false, repeatMode = Player.REPEAT_MODE_OFF))
             .setId("SpringMediaSession")
             .build()
     }
@@ -185,7 +259,10 @@ class SpringMediaLibraryService : MediaLibraryService() {
         return mediaLibrarySession
     }
 
+    internal fun getMediaLibrarySessionForTest(): MediaLibrarySession? = mediaLibrarySession
+
     override fun onTaskRemoved(rootIntent: Intent?) {
+        persistPlaybackResumptionSnapshot()
         val prefs = getSharedPreferences("spring_prefs", MODE_PRIVATE)
         val stopOnTaskRemoved = prefs.getBoolean("stop_on_task_removed", false)
         if (stopOnTaskRemoved || !player.playWhenReady || player.mediaItemCount == 0) {
@@ -196,6 +273,7 @@ class SpringMediaLibraryService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        persistPlaybackResumptionSnapshot()
         instance = null
         serviceScope.cancel()
         mediaLibrarySession?.run {
@@ -206,18 +284,266 @@ class SpringMediaLibraryService : MediaLibraryService() {
         super.onDestroy()
     }
 
-    private fun drawableUri(resId: Int): Uri {
-        return Uri.parse("${ContentResolver.SCHEME_ANDROID_RESOURCE}://$packageName/$resId")
+    /**
+     * Rebuilds the Android Auto / notification custom action layout dynamically to match the active
+     * track's Liked state, Shuffle toggle, and Repeat mode.
+     */
+    fun refreshCustomLayout() {
+        val session = mediaLibrarySession ?: return
+        customLayoutJob?.cancel()
+        customLayoutJob = serviceScope.launch {
+            val currentId = withContext(Dispatchers.Main) {
+                player.currentMediaItem?.mediaId.orEmpty()
+            }
+            val isFav = if (currentId.isNotBlank()) {
+                getRepository()?.isFavorite(currentId) ?: false
+            } else {
+                false
+            }
+            withContext(Dispatchers.Main) {
+                val buttons = buildCustomLayout(
+                    isFavorite = isFav,
+                    shuffleEnabled = player.shuffleModeEnabled,
+                    repeatMode = player.repeatMode
+                )
+                session.setCustomLayout(buttons)
+            }
+        }
     }
 
-    private fun getRepository(): MusicRepository? {
+    /**
+     * Notifies connected Android Auto / MediaBrowser clients that browse folders updated (e.g.
+     * newly imported Amazon/Spotify playlist, liked song toggle, or finished download).
+     */
+    fun notifyLibraryChanged() {
+        val session = mediaLibrarySession ?: return
+        ContextCompat.getMainExecutor(this).execute {
+            val nullParams: LibraryParams? = null
+            session.notifyChildrenChanged(ROOT_ID, 4, nullParams)
+            session.notifyChildrenChanged(CATEGORY_HOME, Int.MAX_VALUE, nullParams)
+            session.notifyChildrenChanged(CATEGORY_LIBRARY, Int.MAX_VALUE, nullParams)
+            session.notifyChildrenChanged(CATEGORY_PLAYLISTS, Int.MAX_VALUE, nullParams)
+            session.notifyChildrenChanged(CATEGORY_FAVORITES, Int.MAX_VALUE, nullParams)
+            session.notifyChildrenChanged(CATEGORY_DOWNLOADS, Int.MAX_VALUE, nullParams)
+            session.notifyChildrenChanged(CATEGORY_RECENT, Int.MAX_VALUE, nullParams)
+        }
+    }
+
+    /**
+     * Persists the active playback queue, track index, position, and playback modes so Android Auto
+     * and Bluetooth/system resumption can restore the exact car session seamlessly across drives.
+     */
+    fun persistPlaybackResumptionSnapshot() {
+        if (!::player.isInitialized) return
+        val app = applicationContext as? SpringApplication
+        val runCapture = {
+            val count = player.mediaItemCount
+            if (count > 0) {
+                val safeIndex = player.currentMediaItemIndex.coerceIn(0, count - 1)
+                val posMs = player.currentPosition.coerceAtLeast(0L)
+                val shuffle = player.shuffleModeEnabled
+                val repeat = player.repeatMode
+                val capturedSongs = (0 until minOf(count, 20)).mapNotNull { idx ->
+                    val item = player.getMediaItemAt(idx)
+                    songCache[item.mediaId]
+                        ?: app?.playerManager?.queue?.value?.find { it.id == item.mediaId }
+                        ?: Song.fromMediaItem(item)
+                }
+                if (capturedSongs.isNotEmpty()) {
+                    serviceScope.launch {
+                        saveResumptionJson(
+                            songs = capturedSongs,
+                            currentIndex = safeIndex.coerceIn(0, capturedSongs.lastIndex),
+                            positionMs = posMs,
+                            shuffleEnabled = shuffle,
+                            repeatMode = repeat
+                        )
+                    }
+                }
+            }
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            runCapture()
+        } else {
+            ContextCompat.getMainExecutor(this).execute(runCapture)
+        }
+    }
+
+    private fun saveResumptionJson(
+        songs: List<Song>,
+        currentIndex: Int,
+        positionMs: Long,
+        shuffleEnabled: Boolean,
+        repeatMode: Int
+    ) {
+        runCatching {
+            val arr = JSONArray()
+            for (s in songs) {
+                arr.put(JSONObject().apply {
+                    put("id", s.id)
+                    put("title", s.title)
+                    put("artist", s.artist)
+                    put("album", s.album)
+                    put("coverUrl", s.coverUrl)
+                    put("audioUrl", s.audioUrl)
+                    put("durationMs", s.durationMs)
+                    put("mood", s.mood)
+                    put("sourceEngine", s.sourceEngine)
+                    put("spotifyId", s.spotifyId ?: "")
+                    put("isDownloaded", s.isDownloaded)
+                    put("localFilePath", s.localFilePath ?: "")
+                })
+            }
+            val root = JSONObject().apply {
+                put("index", currentIndex)
+                put("positionMs", positionMs)
+                put("shuffle", shuffleEnabled)
+                put("repeat", repeatMode)
+                put("savedAt", System.currentTimeMillis())
+                put("songs", arr)
+            }
+            getSharedPreferences(RESUME_PREFS, MODE_PRIVATE).edit {
+                putString(KEY_RESUME_SNAPSHOT, root.toString())
+            }
+        }
+    }
+
+    private data class ResumptionSnapshot(
+        val songs: List<Song>,
+        val index: Int,
+        val positionMs: Long,
+        val shuffleEnabled: Boolean,
+        val repeatMode: Int
+    )
+
+    private fun loadResumptionSnapshot(): ResumptionSnapshot? {
+        val raw = getSharedPreferences(RESUME_PREFS, MODE_PRIVATE)
+            .getString(KEY_RESUME_SNAPSHOT, null) ?: return null
+        return runCatching {
+            val root = JSONObject(raw)
+            val arr = root.optJSONArray("songs") ?: return@runCatching null
+            val list = mutableListOf<Song>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id")
+                val title = obj.optString("title")
+                if (id.isBlank() || title.isBlank()) continue
+                list.add(
+                    Song(
+                        id = id,
+                        title = title,
+                        artist = obj.optString("artist", "Spring Music"),
+                        album = obj.optString("album", "Spring Music"),
+                        coverUrl = obj.optString("coverUrl", ""),
+                        audioUrl = obj.optString("audioUrl", ""),
+                        durationMs = obj.optLong("durationMs", 0L),
+                        mood = obj.optString("mood", "Spring"),
+                        sourceEngine = obj.optString("sourceEngine", "jiosaavn"),
+                        spotifyId = obj.optString("spotifyId", "").takeIf { it.isNotBlank() },
+                        isDownloaded = obj.optBoolean("isDownloaded", false),
+                        localFilePath = obj.optString("localFilePath", "").takeIf { it.isNotBlank() }
+                    )
+                )
+            }
+            if (list.isEmpty()) return@runCatching null
+            ResumptionSnapshot(
+                songs = list,
+                index = root.optInt("index", 0).coerceIn(0, list.lastIndex),
+                positionMs = root.optLong("positionMs", 0L).coerceAtLeast(0L),
+                shuffleEnabled = root.optBoolean("shuffle", false),
+                repeatMode = root.optInt("repeat", Player.REPEAT_MODE_OFF)
+            )
+        }.getOrNull()
+    }
+
+    internal fun buildCustomLayout(
+        isFavorite: Boolean,
+        shuffleEnabled: Boolean,
+        repeatMode: Int
+    ): List<CommandButton> {
+        val favButton = CommandButton.Builder()
+            .setDisplayName(getString(if (isFavorite) R.string.auto_action_unlike else R.string.auto_action_like))
+            .setIconResId(if (isFavorite) R.drawable.ic_auto_favorite else R.drawable.ic_auto_favorite_border)
+            .setSessionCommand(SessionCommand(CMD_TOGGLE_FAVORITE, Bundle.EMPTY))
+            .setExtras(Bundle().apply {
+                putInt(
+                    MediaConstants.EXTRAS_KEY_COMMAND_BUTTON_ICON_COMPAT,
+                    if (isFavorite) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED
+                )
+            })
+            .build()
+
+        val radioButton = CommandButton.Builder()
+            .setDisplayName(getString(R.string.auto_action_radio))
+            .setIconResId(R.drawable.ic_auto_radio)
+            .setSessionCommand(SessionCommand(CMD_START_RADIO, Bundle.EMPTY))
+            .setExtras(Bundle().apply {
+                putInt(
+                    MediaConstants.EXTRAS_KEY_COMMAND_BUTTON_ICON_COMPAT,
+                    CommandButton.ICON_RADIO
+                )
+            })
+            .build()
+
+        val shuffleButton = CommandButton.Builder()
+            .setDisplayName(getString(if (shuffleEnabled) R.string.auto_action_shuffle_on else R.string.auto_action_shuffle_off))
+            .setIconResId(if (shuffleEnabled) R.drawable.ic_auto_shuffle_on else R.drawable.ic_auto_shuffle_off)
+            .setSessionCommand(SessionCommand(CMD_TOGGLE_SHUFFLE, Bundle.EMPTY))
+            .setExtras(Bundle().apply {
+                putInt(
+                    MediaConstants.EXTRAS_KEY_COMMAND_BUTTON_ICON_COMPAT,
+                    if (shuffleEnabled) CommandButton.ICON_SHUFFLE_ON else CommandButton.ICON_SHUFFLE_OFF
+                )
+            })
+            .build()
+
+        val (repeatLabel, repeatDrawable, repeatCompat) = when (repeatMode) {
+            Player.REPEAT_MODE_ALL -> Triple(
+                getString(R.string.auto_action_repeat_all),
+                R.drawable.ic_auto_repeat_all,
+                CommandButton.ICON_REPEAT_ALL
+            )
+            Player.REPEAT_MODE_ONE -> Triple(
+                getString(R.string.auto_action_repeat_one),
+                R.drawable.ic_auto_repeat_one,
+                CommandButton.ICON_REPEAT_ONE
+            )
+            else -> Triple(
+                getString(R.string.auto_action_repeat_off),
+                R.drawable.ic_auto_repeat_off,
+                CommandButton.ICON_REPEAT_OFF
+            )
+        }
+        val repeatButton = CommandButton.Builder()
+            .setDisplayName(repeatLabel)
+            .setIconResId(repeatDrawable)
+            .setSessionCommand(SessionCommand(CMD_TOGGLE_REPEAT, Bundle.EMPTY))
+            .setExtras(Bundle().apply {
+                putInt(MediaConstants.EXTRAS_KEY_COMMAND_BUTTON_ICON_COMPAT, repeatCompat)
+            })
+            .build()
+
+        return listOf(favButton, radioButton, shuffleButton, repeatButton)
+    }
+
+    internal fun drawableUri(resId: Int): Uri {
+        return "${ContentResolver.SCHEME_ANDROID_RESOURCE}://$packageName/$resId".toUri()
+    }
+
+    internal fun getRepository(): MusicRepository? {
         return (applicationContext as? SpringApplication)?.repository
     }
 
     private fun applyPreferredQuality(song: Song): Song {
         if (!song.localFilePath.isNullOrBlank() || song.qualityList.isEmpty()) return song
         val prefs = getSharedPreferences("spring_prefs", MODE_PRIVATE)
-        val targetQuality = prefs.getString("streaming_quality", "320kbps") ?: "320kbps"
+        val userPref = prefs.getString("streaming_quality", "320kbps") ?: "320kbps"
+        val net = AdaptiveNetworkManager.currentStatus
+        val targetQuality = DataSaverPreferences.current.effectiveStreamingBitrate(
+            userPreference = userPref,
+            networkTier = net.tier,
+            isMetered = net.isMetered
+        )
         val targetBitrate = targetQuality.replace("kbps", "", ignoreCase = true).trim()
         val matched = song.qualityList.find {
             it.label.contains(targetBitrate, ignoreCase = true) && it.url.isNotBlank()
@@ -229,7 +555,7 @@ class SpringMediaLibraryService : MediaLibraryService() {
         }
     }
 
-    private fun cacheSongsForParent(parentId: String, songs: List<Song>) {
+    internal fun cacheSongsForParent(parentId: String, songs: List<Song>) {
         if (songs.isEmpty()) return
         containerSongsCache[parentId] = songs
         for (s in songs) {
@@ -238,7 +564,7 @@ class SpringMediaLibraryService : MediaLibraryService() {
         }
     }
 
-    private suspend fun collectAllLibrarySongs(repo: MusicRepository): List<Song> {
+    internal suspend fun collectAllLibrarySongs(repo: MusicRepository): List<Song> {
         val favs = runCatching { repo.getFavorites().first() }.getOrDefault(emptyList())
         val dls = runCatching { repo.getDownloads().first() }.getOrDefault(emptyList())
         val recents = runCatching { repo.getRecentlyPlayed().first() }.getOrDefault(emptyList())
@@ -248,7 +574,7 @@ class SpringMediaLibraryService : MediaLibraryService() {
         return combined
     }
 
-    private suspend fun resolveSongById(mediaId: String): Song? {
+    internal suspend fun resolveSongById(mediaId: String): Song? {
         if (mediaId.isBlank()) return null
 
         songCache[mediaId]?.let { return it }
@@ -277,7 +603,7 @@ class SpringMediaLibraryService : MediaLibraryService() {
         return null
     }
 
-    private suspend fun resolvePlayableSong(item: MediaItem): Song? {
+    internal suspend fun resolvePlayableSong(item: MediaItem): Song? {
         val searchQuery = item.requestMetadata.searchQuery?.trim()
         if (!searchQuery.isNullOrBlank() && item.mediaId.isBlank()) {
             val repo = getRepository()
@@ -292,7 +618,7 @@ class SpringMediaLibraryService : MediaLibraryService() {
         return preparePlayableSong(resolved)
     }
 
-    private fun preparePlayableSong(song: Song): Song {
+    internal fun preparePlayableSong(song: Song): Song {
         val withQuality = applyPreferredQuality(song)
         return if (withQuality.effectivePlayableUri.isNotBlank()) {
             withQuality
@@ -301,7 +627,146 @@ class SpringMediaLibraryService : MediaLibraryService() {
         }
     }
 
+    private fun isOfflinePlayable(song: Song): Boolean {
+        return MediaCacheManager.isSongPlayableOffline(applicationContext, song)
+    }
+
+    private fun applyCarPagination(items: List<MediaItem>, page: Int, pageSize: Int): List<MediaItem> {
+        if (items.isEmpty()) return emptyList()
+        // Android Auto & AAOS often omit pagination (pageSize == Int.MAX_VALUE or <= 0).
+        // Enforce a safe per-screen distraction & Binder IPC cap while honoring explicit paging.
+        return if (page >= 0 && pageSize in 1..200 && items.size > pageSize) {
+            val fromIndex = (page * pageSize).coerceAtMost(items.size)
+            val toIndex = (fromIndex + pageSize).coerceAtMost(items.size)
+            items.subList(fromIndex, toIndex)
+        } else {
+            items.take(MAX_CAR_ITEMS_PER_CONTAINER)
+        }
+    }
+
     inner class SpringLibrarySessionCallback : MediaLibrarySession.Callback {
+
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): MediaSession.ConnectionResult {
+            val isAutoOrSystem = session.isAutoCompanionController(controller) ||
+                session.isMediaNotificationController(controller) ||
+                controller.isTrusted ||
+                controller.packageName == packageName
+
+            if (!isAutoOrSystem) {
+                return MediaSession.ConnectionResult.AcceptedResultBuilder(session).build()
+            }
+
+            val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
+                .buildUpon()
+                .add(SessionCommand(CMD_TOGGLE_FAVORITE, Bundle.EMPTY))
+                .add(SessionCommand(CMD_START_RADIO, Bundle.EMPTY))
+                .add(SessionCommand(CMD_TOGGLE_SHUFFLE, Bundle.EMPTY))
+                .add(SessionCommand(CMD_TOGGLE_REPEAT, Bundle.EMPTY))
+                .build()
+
+            val activeSongId = player.currentMediaItem?.mediaId
+            val cachedFav = activeSongId?.let { songCache[it]?.isFavorite } ?: false
+            val customButtons = buildCustomLayout(
+                isFavorite = cachedFav,
+                shuffleEnabled = player.shuffleModeEnabled,
+                repeatMode = player.repeatMode
+            )
+
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(sessionCommands)
+                .setCustomLayout(customButtons)
+                .build()
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle
+        ): ListenableFuture<SessionResult> {
+            val app = applicationContext as? SpringApplication
+            when (customCommand.customAction) {
+                CMD_TOGGLE_FAVORITE -> {
+                    val future = SettableFuture.create<SessionResult>()
+                    val mediaId = args.getString(MediaConstants.EXTRA_KEY_MEDIA_ID)
+                        ?: player.currentMediaItem?.mediaId
+                        ?: ""
+                    serviceScope.launch {
+                        try {
+                            val song = if (mediaId.isNotBlank()) {
+                                resolveSongById(mediaId) ?: player.currentMediaItem?.let { Song.fromMediaItem(it) }
+                            } else {
+                                null
+                            }
+                            if (song != null) {
+                                val newFav = getRepository()?.toggleFavorite(song) ?: !song.isFavorite
+                                songCache[song.id] = song.copy(isFavorite = newFav)
+                                refreshCustomLayout()
+                                notifyLibraryChanged()
+                                future.set(SessionResult(SessionResult.RESULT_SUCCESS))
+                            } else {
+                                future.set(SessionResult(SessionError.ERROR_INVALID_STATE))
+                            }
+                        } catch (_: Exception) {
+                            future.set(SessionResult(SessionError.ERROR_UNKNOWN))
+                        }
+                    }
+                    return future
+                }
+
+                CMD_START_RADIO -> {
+                    val mediaId = args.getString(MediaConstants.EXTRA_KEY_MEDIA_ID)
+                        ?: player.currentMediaItem?.mediaId
+                        ?: ""
+                    val future = SettableFuture.create<SessionResult>()
+                    serviceScope.launch {
+                        try {
+                            val seed = resolveSongById(mediaId)
+                                ?: withContext(Dispatchers.Main) {
+                                    player.currentMediaItem?.let { Song.fromMediaItem(it) }
+                                }
+                            if (seed != null && app != null) {
+                                withContext(Dispatchers.Main) {
+                                    app.playerManager.startSongRadio(seed)
+                                }
+                                future.set(SessionResult(SessionResult.RESULT_SUCCESS))
+                            } else {
+                                future.set(SessionResult(SessionError.ERROR_INVALID_STATE))
+                            }
+                        } catch (_: Exception) {
+                            future.set(SessionResult(SessionError.ERROR_UNKNOWN))
+                        }
+                    }
+                    return future
+                }
+
+                CMD_TOGGLE_SHUFFLE -> {
+                    val nextShuffle = !player.shuffleModeEnabled
+                    player.shuffleModeEnabled = nextShuffle
+                    app?.playerManager?.syncModesFromService(nextShuffle, player.repeatMode)
+                    refreshCustomLayout()
+                    persistPlaybackResumptionSnapshot()
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+
+                CMD_TOGGLE_REPEAT -> {
+                    val nextRepeat = when (player.repeatMode) {
+                        Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+                        Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+                        else -> Player.REPEAT_MODE_OFF
+                    }
+                    player.repeatMode = nextRepeat
+                    app?.playerManager?.syncModesFromService(player.shuffleModeEnabled, nextRepeat)
+                    refreshCustomLayout()
+                    persistPlaybackResumptionSnapshot()
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+            }
+            return super.onCustomCommand(session, controller, customCommand, args)
+        }
 
         override fun onGetLibraryRoot(
             session: MediaLibrarySession,
@@ -311,8 +776,14 @@ class SpringMediaLibraryService : MediaLibraryService() {
             val rootExtras = Bundle().apply {
                 putBoolean(KEY_CONTENT_STYLE_SUPPORTED, true)
                 putBoolean(KEY_SEARCH_SUPPORTED, true)
-                putInt(KEY_CONTENT_STYLE_BROWSABLE, CONTENT_STYLE_LIST)
-                putInt(KEY_CONTENT_STYLE_PLAYABLE, CONTENT_STYLE_LIST)
+                putInt(
+                    MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE,
+                    MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
+                )
+                putInt(
+                    MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE,
+                    MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
+                )
             }
             val libraryParams = LibraryParams.Builder()
                 .setExtras(rootExtras)
@@ -348,17 +819,24 @@ class SpringMediaLibraryService : MediaLibraryService() {
             params: LibraryParams?
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
             val future = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
+            val isOfflineMode = (params?.isOffline == true) || !AdaptiveNetworkManager.currentStatus.isConnected
 
             if (parentId == ROOT_ID) {
+                val hintLimit = params?.extras?.let { ext ->
+                    ext.getInt(KEY_AUTO_ROOT_CHILDREN_LIMIT, 0).takeIf { it > 0 }
+                        ?: ext.getInt(KEY_ROOT_CHILDREN_LIMIT, 0).takeIf { it > 0 }
+                } ?: 4
+                val maxTabs = hintLimit.coerceIn(1, 4)
+
                 val rootTabs = listOf(
                     createBrowsableCategory(
                         id = CATEGORY_HOME,
                         title = "Home",
-                        subtitle = "Recent tracks, mixes & charts",
+                        subtitle = if (isOfflineMode) "Offline downloads & saved tracks" else "Recent tracks, mixes & charts",
                         iconRes = R.drawable.ic_auto_home,
                         mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_MIXED,
-                        browsableStyle = CONTENT_STYLE_LIST,
-                        playableStyle = CONTENT_STYLE_LIST
+                        browsableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+                        playableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
                     ),
                     createBrowsableCategory(
                         id = CATEGORY_LIBRARY,
@@ -366,8 +844,8 @@ class SpringMediaLibraryService : MediaLibraryService() {
                         subtitle = "Liked songs, downloads, playlists & more",
                         iconRes = R.drawable.ic_auto_library,
                         mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_MIXED,
-                        browsableStyle = CONTENT_STYLE_LIST,
-                        playableStyle = CONTENT_STYLE_LIST
+                        browsableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+                        playableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
                     ),
                     createBrowsableCategory(
                         id = CATEGORY_PLAYLISTS,
@@ -375,27 +853,28 @@ class SpringMediaLibraryService : MediaLibraryService() {
                         subtitle = "Your custom & imported playlists",
                         iconRes = R.drawable.ic_auto_playlists,
                         mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS,
-                        browsableStyle = CONTENT_STYLE_GRID,
-                        playableStyle = CONTENT_STYLE_LIST
+                        browsableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM,
+                        playableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
                     ),
                     createBrowsableCategory(
                         id = CATEGORY_EXPLORE,
                         title = "Explore",
-                        subtitle = "Moods, genres & top charts",
+                        subtitle = if (isOfflineMode) "Offline library & cached charts" else "Moods, genres & top charts",
                         iconRes = R.drawable.ic_auto_explore,
                         mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_GENRES,
-                        browsableStyle = CONTENT_STYLE_GRID,
-                        playableStyle = CONTENT_STYLE_LIST
+                        browsableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM,
+                        playableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
                     )
-                )
+                ).take(maxTabs)
                 future.set(LibraryResult.ofItemList(rootTabs, params))
                 return future
             }
 
             serviceScope.launch {
                 try {
-                    val items = loadChildrenForParent(parentId)
-                    future.set(LibraryResult.ofItemList(items, params))
+                    val items = loadChildrenForParent(parentId, isOfflineMode)
+                    val sliced = applyCarPagination(items, page, pageSize)
+                    future.set(LibraryResult.ofItemList(sliced, params))
                 } catch (e: Exception) {
                     android.util.Log.e("SpringMediaService", "onGetChildren($parentId) failed: ${e.message}", e)
                     future.set(LibraryResult.ofItemList(emptyList(), params))
@@ -404,27 +883,69 @@ class SpringMediaLibraryService : MediaLibraryService() {
             return future
         }
 
-        private suspend fun loadChildrenForParent(parentId: String): List<MediaItem> {
+        private suspend fun loadChildrenForParent(parentId: String, isOfflineMode: Boolean): List<MediaItem> {
             val repo = getRepository() ?: return emptyList()
 
             return when {
                 parentId == RECENT_ROOT_ID -> {
                     val recents = runCatching { repo.getRecentlyPlayed().first() }.getOrDefault(emptyList())
-                    val fallback = if (recents.isEmpty()) repo.getTopChartsSync() else recents
+                    val dls = runCatching { repo.getDownloads().first() }.getOrDefault(emptyList())
+                    val fallback = when {
+                        isOfflineMode -> (dls + recents.filter { isOfflinePlayable(it) }).distinctBy { it.id }
+                        recents.isNotEmpty() -> recents
+                        else -> repo.getTopChartsSync()
+                    }
                     val tracks = fallback.take(15)
                     cacheSongsForParent(RECENT_ROOT_ID, tracks)
-                    tracks.map { it.toMediaItem(groupTitle = "Jump Back In") }
+                    tracks.map {
+                        it.toMediaItem(groupTitle = if (isOfflineMode) "Offline Jump Back In" else "Jump Back In")
+                    }
                 }
 
                 parentId == CATEGORY_HOME -> {
+                    val dls = runCatching { repo.getDownloads().first() }.getOrDefault(emptyList())
+                    val favs = runCatching { repo.getFavorites().first() }.getOrDefault(emptyList())
                     val recents = runCatching { repo.getRecentlyPlayed().first() }.getOrDefault(emptyList())
+
+                    if (isOfflineMode) {
+                        val offlineTracks = (dls + (favs + recents).filter { isOfflinePlayable(it) })
+                            .distinctBy { it.id }
+                            .take(25)
+                        val homeSongs = offlineTracks.toMutableList()
+                        val items = mutableListOf<MediaItem>()
+                        for (song in offlineTracks) {
+                            items.add(song.toMediaItem(groupTitle = "Available Offline"))
+                        }
+                        val playlists = runCatching { repo.getUserPlaylistsSync() }.getOrDefault(emptyList())
+                        for (pl in playlists) {
+                            val playableCount = pl.songs.count { isOfflinePlayable(it) }
+                            if (playableCount > 0) {
+                                val folderId = "$PREFIX_PLAYLIST${pl.id}"
+                                val offlineSongs = pl.songs.filter { isOfflinePlayable(it) }
+                                cacheSongsForParent(folderId, offlineSongs)
+                                items.add(
+                                    createBrowsableCategory(
+                                        id = folderId,
+                                        title = pl.title,
+                                        subtitle = "$playableCount offline tracks",
+                                        coverUrl = pl.coverUrl.takeIf { it.isNotBlank() },
+                                        iconRes = R.drawable.ic_auto_playlists,
+                                        mediaType = MediaMetadata.MEDIA_TYPE_PLAYLIST,
+                                        groupTitle = "Offline Playlists"
+                                    )
+                                )
+                            }
+                        }
+                        cacheSongsForParent(CATEGORY_HOME, homeSongs)
+                        return items
+                    }
+
                     val recsState = repo.ensureRecommendationsLoaded()
                     val charts = repo.getTopChartsSync()
 
                     val homeSongs = mutableListOf<Song>()
                     val items = mutableListOf<MediaItem>()
 
-                    // Show direct playable songs grouped cleanly for 1-tap car playback
                     val recentSlice = recents.take(6)
                     for (song in recentSlice) {
                         homeSongs.add(song)
@@ -450,7 +971,6 @@ class SpringMediaLibraryService : MediaLibraryService() {
                         items.add(song.toMediaItem(groupTitle = "Top Charts"))
                     }
 
-                    // Also include browsable recommendation sections if available
                     for (section in recsState.sections.take(4)) {
                         if (section.songs.isNotEmpty()) {
                             val secId = "$PREFIX_REC_SECTION${encodeKey(section.categoryKey)}"
@@ -527,12 +1047,16 @@ class SpringMediaLibraryService : MediaLibraryService() {
                         )
                     )
 
-                    // Surface top library tracks directly underneath for instant driving access
-                    val quickLibraryTracks = (favs + dls + recents).distinctBy { it.id }.take(10)
+                    val quickLibraryTracks = if (isOfflineMode) {
+                        (dls + (favs + recents).filter { isOfflinePlayable(it) }).distinctBy { it.id }.take(10)
+                    } else {
+                        (favs + dls + recents).distinctBy { it.id }.take(10)
+                    }
                     if (quickLibraryTracks.isNotEmpty()) {
                         cacheSongsForParent(CATEGORY_LIBRARY, quickLibraryTracks)
+                        val groupLabel = if (isOfflineMode) "Quick Play Offline" else "Quick Play from Library"
                         quickLibraryTracks.forEach { song ->
-                            items.add(song.toMediaItem(groupTitle = "Quick Play from Library"))
+                            items.add(song.toMediaItem(groupTitle = groupLabel))
                         }
                     }
 
@@ -541,6 +1065,7 @@ class SpringMediaLibraryService : MediaLibraryService() {
 
                 parentId == CATEGORY_PLAYLISTS -> {
                     val favs = runCatching { repo.getFavorites().first() }.getOrDefault(emptyList())
+                    val dls = runCatching { repo.getDownloads().first() }.getOrDefault(emptyList())
                     val playlists = runCatching { repo.getUserPlaylistsSync() }.getOrDefault(emptyList())
                     val items = mutableListOf<MediaItem>()
 
@@ -555,14 +1080,37 @@ class SpringMediaLibraryService : MediaLibraryService() {
                         )
                     )
 
+                    if (dls.isNotEmpty()) {
+                        items.add(
+                            createBrowsableCategory(
+                                id = CATEGORY_DOWNLOADS,
+                                title = "Downloaded",
+                                subtitle = "${dls.size} offline tracks",
+                                coverUrl = dls.firstOrNull { it.coverUrl.isNotBlank() }?.coverUrl,
+                                iconRes = R.drawable.ic_auto_download,
+                                mediaType = MediaMetadata.MEDIA_TYPE_PLAYLIST
+                            )
+                        )
+                    }
+
                     for (playlist in playlists) {
+                        val songs = if (isOfflineMode) {
+                            playlist.songs.filter { isOfflinePlayable(it) }
+                        } else {
+                            playlist.songs
+                        }
+                        if (isOfflineMode && songs.isEmpty()) continue
                         val folderId = "$PREFIX_PLAYLIST${playlist.id}"
-                        cacheSongsForParent(folderId, playlist.songs)
+                        cacheSongsForParent(folderId, songs)
                         items.add(
                             createBrowsableCategory(
                                 id = folderId,
                                 title = playlist.title,
-                                subtitle = playlist.subtitle.ifBlank { "${playlist.songs.size} songs" },
+                                subtitle = if (isOfflineMode) {
+                                    "${songs.size} offline songs"
+                                } else {
+                                    playlist.subtitle.ifBlank { "${playlist.songs.size} songs" }
+                                },
                                 coverUrl = playlist.coverUrl.takeIf { it.isNotBlank() },
                                 iconRes = R.drawable.ic_auto_playlists,
                                 mediaType = MediaMetadata.MEDIA_TYPE_PLAYLIST
@@ -574,8 +1122,9 @@ class SpringMediaLibraryService : MediaLibraryService() {
 
                 parentId == CATEGORY_FAVORITES -> {
                     val favs = runCatching { repo.getFavorites().first() }.getOrDefault(emptyList())
-                    cacheSongsForParent(CATEGORY_FAVORITES, favs)
-                    favs.map { it.toMediaItem() }
+                    val filtered = if (isOfflineMode) favs.filter { isOfflinePlayable(it) } else favs
+                    cacheSongsForParent(CATEGORY_FAVORITES, filtered)
+                    filtered.map { it.toMediaItem() }
                 }
 
                 parentId == CATEGORY_DOWNLOADS -> {
@@ -586,12 +1135,14 @@ class SpringMediaLibraryService : MediaLibraryService() {
 
                 parentId == CATEGORY_RECENT -> {
                     val recents = runCatching { repo.getRecentlyPlayed().first() }.getOrDefault(emptyList())
-                    cacheSongsForParent(CATEGORY_RECENT, recents)
-                    recents.map { it.toMediaItem() }
+                    val filtered = if (isOfflineMode) recents.filter { isOfflinePlayable(it) } else recents
+                    cacheSongsForParent(CATEGORY_RECENT, filtered)
+                    filtered.map { it.toMediaItem() }
                 }
 
                 parentId == CATEGORY_ARTISTS -> {
                     val allSongs = collectAllLibrarySongs(repo)
+                        .let { list -> if (isOfflineMode) list.filter { isOfflinePlayable(it) } else list }
                     allSongs.groupBy { it.artist.ifBlank { "Various Artists" } }
                         .entries
                         .sortedByDescending { it.value.size }
@@ -611,6 +1162,7 @@ class SpringMediaLibraryService : MediaLibraryService() {
 
                 parentId == CATEGORY_ALBUMS -> {
                     val allSongs = collectAllLibrarySongs(repo)
+                        .let { list -> if (isOfflineMode) list.filter { isOfflinePlayable(it) } else list }
                     allSongs.groupBy { it.album.ifBlank { it.title } }
                         .entries
                         .sortedByDescending { it.value.size }
@@ -630,6 +1182,33 @@ class SpringMediaLibraryService : MediaLibraryService() {
 
                 parentId == CATEGORY_EXPLORE -> {
                     val items = mutableListOf<MediaItem>()
+                    if (isOfflineMode) {
+                        val dls = runCatching { repo.getDownloads().first() }.getOrDefault(emptyList())
+                        items.add(
+                            createBrowsableCategory(
+                                id = CATEGORY_DOWNLOADS,
+                                title = "Downloaded Music",
+                                subtitle = "${dls.size} songs ready offline",
+                                iconRes = R.drawable.ic_auto_download,
+                                mediaType = MediaMetadata.MEDIA_TYPE_PLAYLIST
+                            )
+                        )
+                        val cachedCharts = repo.getTopChartsSync().filter { isOfflinePlayable(it) }
+                        if (cachedCharts.isNotEmpty()) {
+                            cacheSongsForParent(CATEGORY_TOP_CHARTS, cachedCharts)
+                            items.add(
+                                createBrowsableCategory(
+                                    id = CATEGORY_TOP_CHARTS,
+                                    title = "Cached Top Charts",
+                                    subtitle = "${cachedCharts.size} cached tracks",
+                                    iconRes = R.drawable.ic_auto_explore,
+                                    mediaType = MediaMetadata.MEDIA_TYPE_PLAYLIST
+                                )
+                            )
+                        }
+                        return items
+                    }
+
                     items.add(
                         createBrowsableCategory(
                             id = CATEGORY_TOP_CHARTS,
@@ -655,6 +1234,7 @@ class SpringMediaLibraryService : MediaLibraryService() {
 
                 parentId == CATEGORY_TOP_CHARTS -> {
                     val charts = repo.getTopChartsSync()
+                        .let { list -> if (isOfflineMode) list.filter { isOfflinePlayable(it) } else list }
                     cacheSongsForParent(CATEGORY_TOP_CHARTS, charts)
                     charts.map { it.toMediaItem() }
                 }
@@ -662,8 +1242,13 @@ class SpringMediaLibraryService : MediaLibraryService() {
                 parentId.startsWith(PREFIX_PLAYLIST) -> {
                     val playlistId = parentId.removePrefix(PREFIX_PLAYLIST)
                     val playlist: Playlist = repo.getPlaylistDetails(playlistId)
-                    cacheSongsForParent(parentId, playlist.songs)
-                    playlist.songs.map { it.toMediaItem() }
+                    val songs = if (isOfflineMode) {
+                        playlist.songs.filter { isOfflinePlayable(it) }
+                    } else {
+                        playlist.songs
+                    }
+                    cacheSongsForParent(parentId, songs)
+                    songs.map { it.toMediaItem() }
                 }
 
                 parentId.startsWith(PREFIX_MOOD) -> {
@@ -671,14 +1256,16 @@ class SpringMediaLibraryService : MediaLibraryService() {
                     val cached = containerSongsCache[parentId]
                     val songs = if (!cached.isNullOrEmpty()) {
                         cached
-                    } else {
+                    } else if (!isOfflineMode) {
                         val mood = PresetCatalog.MOOD_CATEGORIES.find { it.id == moodId }
                         if (mood != null) {
                             repo.searchSongs(mood.searchTag, mood.title)
                         } else {
                             emptyList()
                         }
-                    }
+                    } else {
+                        emptyList()
+                    }.let { list -> if (isOfflineMode) list.filter { isOfflinePlayable(it) } else list }
                     cacheSongsForParent(parentId, songs)
                     songs.map { it.toMediaItem() }
                 }
@@ -692,7 +1279,7 @@ class SpringMediaLibraryService : MediaLibraryService() {
                         collectAllLibrarySongs(repo).filter {
                             it.artist.ifBlank { "Various Artists" }.equals(artistName, ignoreCase = true)
                         }
-                    }
+                    }.let { list -> if (isOfflineMode) list.filter { isOfflinePlayable(it) } else list }
                     cacheSongsForParent(parentId, songs)
                     songs.map { it.toMediaItem() }
                 }
@@ -706,7 +1293,7 @@ class SpringMediaLibraryService : MediaLibraryService() {
                         collectAllLibrarySongs(repo).filter {
                             it.album.ifBlank { it.title }.equals(albumName, ignoreCase = true)
                         }
-                    }
+                    }.let { list -> if (isOfflineMode) list.filter { isOfflinePlayable(it) } else list }
                     cacheSongsForParent(parentId, songs)
                     songs.map { it.toMediaItem() }
                 }
@@ -719,7 +1306,7 @@ class SpringMediaLibraryService : MediaLibraryService() {
                         val sectionKey = decodeKey(parentId.removePrefix(PREFIX_REC_SECTION))
                         val recs = repo.ensureRecommendationsLoaded()
                         recs.sections.find { it.categoryKey == sectionKey }?.songs.orEmpty()
-                    }
+                    }.let { list -> if (isOfflineMode) list.filter { isOfflinePlayable(it) } else list }
                     cacheSongsForParent(parentId, songs)
                     songs.map { it.toMediaItem() }
                 }
@@ -741,18 +1328,32 @@ class SpringMediaLibraryService : MediaLibraryService() {
                         future.set(LibraryResult.ofItem(preparePlayableSong(song).toMediaItem(), null))
                         return@launch
                     }
-                    val folderItem = when (mediaId) {
-                        ROOT_ID -> createBrowsableCategory(ROOT_ID, "Spring Music", "", iconRes = R.drawable.ic_auto_music)
-                        CATEGORY_HOME -> createBrowsableCategory(CATEGORY_HOME, "Home", "Recent & recommended", iconRes = R.drawable.ic_auto_home)
-                        CATEGORY_LIBRARY -> createBrowsableCategory(CATEGORY_LIBRARY, "Library", "Saved music", iconRes = R.drawable.ic_auto_library)
-                        CATEGORY_PLAYLISTS -> createBrowsableCategory(CATEGORY_PLAYLISTS, "Playlists", "Your playlists", iconRes = R.drawable.ic_auto_playlists)
-                        CATEGORY_EXPLORE -> createBrowsableCategory(CATEGORY_EXPLORE, "Explore", "Moods & charts", iconRes = R.drawable.ic_auto_explore)
-                        CATEGORY_FAVORITES -> createBrowsableCategory(CATEGORY_FAVORITES, "Liked Songs", "", iconRes = R.drawable.ic_auto_favorite)
-                        CATEGORY_DOWNLOADS -> createBrowsableCategory(CATEGORY_DOWNLOADS, "Downloaded", "", iconRes = R.drawable.ic_auto_download)
-                        CATEGORY_RECENT -> createBrowsableCategory(CATEGORY_RECENT, "Recently Played", "", iconRes = R.drawable.ic_auto_recent)
-                        CATEGORY_ARTISTS -> createBrowsableCategory(CATEGORY_ARTISTS, "Artists", "", iconRes = R.drawable.ic_auto_artist)
-                        CATEGORY_ALBUMS -> createBrowsableCategory(CATEGORY_ALBUMS, "Albums", "", iconRes = R.drawable.ic_auto_album)
-                        CATEGORY_TOP_CHARTS -> createBrowsableCategory(CATEGORY_TOP_CHARTS, "Top Charts", "", iconRes = R.drawable.ic_auto_explore)
+                    val folderItem = when {
+                        mediaId == ROOT_ID -> createBrowsableCategory(ROOT_ID, "Spring Music", "", iconRes = R.drawable.ic_auto_music)
+                        mediaId == CATEGORY_HOME -> createBrowsableCategory(CATEGORY_HOME, "Home", "Recent & recommended", iconRes = R.drawable.ic_auto_home)
+                        mediaId == CATEGORY_LIBRARY -> createBrowsableCategory(CATEGORY_LIBRARY, "Library", "Saved music", iconRes = R.drawable.ic_auto_library)
+                        mediaId == CATEGORY_PLAYLISTS -> createBrowsableCategory(CATEGORY_PLAYLISTS, "Playlists", "Your playlists", iconRes = R.drawable.ic_auto_playlists)
+                        mediaId == CATEGORY_EXPLORE -> createBrowsableCategory(CATEGORY_EXPLORE, "Explore", "Moods & charts", iconRes = R.drawable.ic_auto_explore)
+                        mediaId == CATEGORY_FAVORITES -> createBrowsableCategory(CATEGORY_FAVORITES, "Liked Songs", "", iconRes = R.drawable.ic_auto_favorite)
+                        mediaId == CATEGORY_DOWNLOADS -> createBrowsableCategory(CATEGORY_DOWNLOADS, "Downloaded", "", iconRes = R.drawable.ic_auto_download)
+                        mediaId == CATEGORY_RECENT -> createBrowsableCategory(CATEGORY_RECENT, "Recently Played", "", iconRes = R.drawable.ic_auto_recent)
+                        mediaId == CATEGORY_ARTISTS -> createBrowsableCategory(CATEGORY_ARTISTS, "Artists", "", iconRes = R.drawable.ic_auto_artist)
+                        mediaId == CATEGORY_ALBUMS -> createBrowsableCategory(CATEGORY_ALBUMS, "Albums", "", iconRes = R.drawable.ic_auto_album)
+                        mediaId == CATEGORY_TOP_CHARTS -> createBrowsableCategory(CATEGORY_TOP_CHARTS, "Top Charts", "", iconRes = R.drawable.ic_auto_explore)
+                        mediaId.startsWith(PREFIX_PLAYLIST) -> {
+                            val pid = mediaId.removePrefix(PREFIX_PLAYLIST)
+                            val pl = getRepository()?.getUserPlaylistsSync()?.find { it.id == pid }
+                            pl?.let {
+                                createBrowsableCategory(
+                                    id = mediaId,
+                                    title = it.title,
+                                    subtitle = it.subtitle.ifBlank { "${it.songs.size} songs" },
+                                    coverUrl = it.coverUrl.takeIf { c -> c.isNotBlank() },
+                                    iconRes = R.drawable.ic_auto_playlists,
+                                    mediaType = MediaMetadata.MEDIA_TYPE_PLAYLIST
+                                )
+                            }
+                        }
                         else -> null
                     }
                     if (folderItem != null) {
@@ -776,24 +1377,9 @@ class SpringMediaLibraryService : MediaLibraryService() {
             val future = SettableFuture.create<LibraryResult<Void>>()
             serviceScope.launch {
                 try {
-                    val repo = getRepository()
-                    val cleanQuery = query.trim()
-                    val combined = if (cleanQuery.isBlank() || repo == null) {
-                        emptyList()
-                    } else {
-                        val localMatches = collectAllLibrarySongs(repo).filter { s ->
-                            s.title.contains(cleanQuery, ignoreCase = true) ||
-                                s.artist.contains(cleanQuery, ignoreCase = true) ||
-                                s.album.contains(cleanQuery, ignoreCase = true)
-                        }
-                        val remoteMatches = runCatching { repo.searchSongs(cleanQuery, "Auto Search") }
-                            .getOrDefault(emptyList())
-                        (localMatches + remoteMatches).distinctBy { it.id }.take(25)
-                    }
-                    searchResultsCache[cleanQuery] = combined
-                    cacheSongsForParent("search:$cleanQuery", combined)
+                    val items = performAutoSearch(query, params)
                     withContext(Dispatchers.Main) {
-                        session.notifySearchResultChanged(browser, query, combined.size, params)
+                        session.notifySearchResultChanged(browser, query, items.size, params)
                     }
                     future.set(LibraryResult.ofVoid())
                 } catch (e: Exception) {
@@ -816,18 +1402,8 @@ class SpringMediaLibraryService : MediaLibraryService() {
             serviceScope.launch {
                 try {
                     val cleanQuery = query.trim()
-                    val results = searchResultsCache[cleanQuery] ?: run {
-                        val repo = getRepository()
-                        if (cleanQuery.isBlank() || repo == null) emptyList()
-                        else repo.searchSongs(cleanQuery, "Auto Search").also {
-                            searchResultsCache[cleanQuery] = it
-                            cacheSongsForParent("search:$cleanQuery", it)
-                        }
-                    }
-                    val safeSize = if (pageSize > 0) pageSize else 25
-                    val fromIndex = (page.coerceAtLeast(0) * safeSize).coerceAtMost(results.size)
-                    val toIndex = (fromIndex + safeSize).coerceAtMost(results.size)
-                    val paged = results.subList(fromIndex, toIndex).map { it.toMediaItem() }
+                    val results = searchResultsCache[cleanQuery] ?: performAutoSearch(cleanQuery, params)
+                    val paged = applyCarPagination(results, page, pageSize)
                     future.set(LibraryResult.ofItemList(paged, params))
                 } catch (e: Exception) {
                     android.util.Log.e("SpringMediaService", "onGetSearchResult($query) failed: ${e.message}", e)
@@ -835,6 +1411,56 @@ class SpringMediaLibraryService : MediaLibraryService() {
                 }
             }
             return future
+        }
+
+        private suspend fun performAutoSearch(query: String, params: LibraryParams?): List<MediaItem> {
+            val repo = getRepository()
+            val cleanQuery = query.trim()
+            if (cleanQuery.isBlank() || repo == null) return emptyList()
+            val isOfflineMode = (params?.isOffline == true) || !AdaptiveNetworkManager.currentStatus.isConnected
+
+            val matchingPlaylists = runCatching { repo.getUserPlaylistsSync() }.getOrDefault(emptyList())
+                .filter { it.title.contains(cleanQuery, ignoreCase = true) && it.songs.isNotEmpty() }
+                .take(4)
+                .mapNotNull { pl ->
+                    val songs = if (isOfflineMode) pl.songs.filter { isOfflinePlayable(it) } else pl.songs
+                    if (songs.isEmpty()) return@mapNotNull null
+                    val folderId = "$PREFIX_PLAYLIST${pl.id}"
+                    cacheSongsForParent(folderId, songs)
+                    createBrowsableCategory(
+                        id = folderId,
+                        title = pl.title,
+                        subtitle = "${songs.size} songs",
+                        coverUrl = pl.coverUrl.takeIf { it.isNotBlank() },
+                        iconRes = R.drawable.ic_auto_playlists,
+                        mediaType = MediaMetadata.MEDIA_TYPE_PLAYLIST,
+                        groupTitle = "Playlists"
+                    )
+                }
+
+            val localMatches = collectAllLibrarySongs(repo)
+                .let { list -> if (isOfflineMode) list.filter { isOfflinePlayable(it) } else list }
+                .filter { s ->
+                    s.title.contains(cleanQuery, ignoreCase = true) ||
+                        s.artist.contains(cleanQuery, ignoreCase = true) ||
+                        s.album.contains(cleanQuery, ignoreCase = true)
+                }
+
+            val remoteMatches = if (!isOfflineMode) {
+                runCatching { repo.searchSongs(cleanQuery, "Auto Search") }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+
+            val combinedSongs = (localMatches + remoteMatches).distinctBy { it.id }.take(25)
+            cacheSongsForParent("search:$cleanQuery", combinedSongs)
+
+            val songItems = combinedSongs.map { song ->
+                song.toMediaItem(groupTitle = if (matchingPlaylists.isNotEmpty()) "Songs" else null)
+            }
+            val resultItems = matchingPlaylists + songItems
+            searchResultsCache[cleanQuery] = resultItems
+            return resultItems
         }
 
         override fun onAddMediaItems(
@@ -858,7 +1484,7 @@ class SpringMediaLibraryService : MediaLibraryService() {
                         }
                     }
                     future.set(resolved)
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     future.set(mediaItems)
                 }
             }
@@ -885,21 +1511,71 @@ class SpringMediaLibraryService : MediaLibraryService() {
             serviceScope.launch {
                 try {
                     val app = applicationContext as? SpringApplication
+                    val isOffline = !AdaptiveNetworkManager.currentStatus.isConnected
 
-                    // Handle single-item Android Auto tap or voice search
+                    // Handle single-item Android Auto tap or Google Assistant voice search
                     if (mediaItems.size == 1) {
                         val singleItem = mediaItems.first()
                         val searchQuery = singleItem.requestMetadata.searchQuery?.trim()
                         if (!searchQuery.isNullOrBlank() && singleItem.mediaId.isBlank()) {
-                            val searchSongs = getRepository()?.searchSongs(searchQuery, "Voice Search").orEmpty()
+                            val repo = getRepository()
+                            val matchingPlaylist = repo?.getUserPlaylistsSync()?.firstOrNull {
+                                it.songs.isNotEmpty() && it.title.equals(searchQuery, ignoreCase = true)
+                            }
+                            if (matchingPlaylist != null) {
+                                val playableList = matchingPlaylist.songs.map { preparePlayableSong(it) }
+                                cacheSongsForParent("$PREFIX_PLAYLIST${matchingPlaylist.id}", playableList)
+                                app?.playerManager?.syncExternalPlayback(playableList, playableList.first())
+                                future.set(
+                                    MediaSession.MediaItemsWithStartPosition(
+                                        playableList.map { it.toMediaItem() },
+                                        0,
+                                        startPositionMs.coerceAtLeast(0L)
+                                    )
+                                )
+                                return@launch
+                            }
+
+                            val searchSongs = if (!isOffline) {
+                                repo?.searchSongs(searchQuery, "Voice Search").orEmpty()
+                            } else {
+                                repo?.let { r ->
+                                    collectAllLibrarySongs(r).filter { s ->
+                                        isOfflinePlayable(s) && (
+                                            s.title.contains(searchQuery, true) ||
+                                                s.artist.contains(searchQuery, true)
+                                            )
+                                    }
+                                }.orEmpty()
+                            }
                             if (searchSongs.isNotEmpty()) {
                                 val playableList = searchSongs.map { preparePlayableSong(it) }
                                 cacheSongsForParent("search:$searchQuery", playableList)
                                 app?.playerManager?.syncExternalPlayback(playableList, playableList.first())
-                                val resolvedItems = playableList.map { it.toMediaItem() }
                                 future.set(
                                     MediaSession.MediaItemsWithStartPosition(
-                                        resolvedItems,
+                                        playableList.map { it.toMediaItem() },
+                                        0,
+                                        startPositionMs.coerceAtLeast(0L)
+                                    )
+                                )
+                                return@launch
+                            }
+                        }
+
+                        // Support tapping a browsable playlist directly if head unit requests playFromMediaId
+                        if (singleItem.mediaId.startsWith(PREFIX_PLAYLIST)) {
+                            val playlistId = singleItem.mediaId.removePrefix(PREFIX_PLAYLIST)
+                            val playlist = getRepository()?.getPlaylistDetails(playlistId)
+                            val songs = playlist?.songs.orEmpty()
+                                .let { list -> if (isOffline) list.filter { isOfflinePlayable(it) } else list }
+                                .map { preparePlayableSong(it) }
+                            if (songs.isNotEmpty()) {
+                                cacheSongsForParent(singleItem.mediaId, songs)
+                                app?.playerManager?.syncExternalPlayback(songs, songs.first())
+                                future.set(
+                                    MediaSession.MediaItemsWithStartPosition(
+                                        songs.map { it.toMediaItem() },
                                         0,
                                         startPositionMs.coerceAtLeast(0L)
                                     )
@@ -910,6 +1586,14 @@ class SpringMediaLibraryService : MediaLibraryService() {
 
                         val clickedSong = resolvePlayableSong(singleItem)
                         if (clickedSong != null) {
+                            if (isOffline && !isOfflinePlayable(clickedSong)) {
+                                mediaLibrarySession?.sendError(
+                                    SessionError(
+                                        SessionError.ERROR_IO,
+                                        getString(R.string.auto_error_offline_unplayable)
+                                    )
+                                )
+                            }
                             val parentId = songParentCache[clickedSong.id]
                             val parentSongs = if (parentId != null) containerSongsCache[parentId] else null
                             val queueSongs = if (!parentSongs.isNullOrEmpty() && parentSongs.any { it.id == clickedSong.id }) {
@@ -966,14 +1650,47 @@ class SpringMediaLibraryService : MediaLibraryService() {
             val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
             serviceScope.launch {
                 try {
+                    val app = applicationContext as? SpringApplication
+                    val snapshot = loadResumptionSnapshot()
+                    if (snapshot != null && snapshot.songs.isNotEmpty()) {
+                        val preparedSongs = snapshot.songs.map { preparePlayableSong(it) }
+                        val idx = snapshot.index.coerceIn(0, preparedSongs.lastIndex)
+                        cacheSongsForParent(CATEGORY_RECENT, preparedSongs)
+                        withContext(Dispatchers.Main) {
+                            player.shuffleModeEnabled = snapshot.shuffleEnabled
+                            player.repeatMode = snapshot.repeatMode
+                            app?.playerManager?.syncModesFromService(snapshot.shuffleEnabled, snapshot.repeatMode)
+                        }
+                        app?.playerManager?.syncExternalPlayback(preparedSongs, preparedSongs[idx])
+                        future.set(
+                            MediaSession.MediaItemsWithStartPosition(
+                                preparedSongs.map { it.toMediaItem() },
+                                idx,
+                                snapshot.positionMs
+                            )
+                        )
+                        return@launch
+                    }
+
                     val repo = getRepository()
+                    val isOffline = !AdaptiveNetworkManager.currentStatus.isConnected
+                    val dls = repo?.getDownloads()?.first().orEmpty()
                     val recents = repo?.getRecentlyPlayed()?.first().orEmpty()
                     val favs = if (recents.isEmpty()) repo?.getFavorites()?.first().orEmpty() else emptyList()
-                    val charts = if (recents.isEmpty() && favs.isEmpty()) repo?.getTopChartsSync().orEmpty() else emptyList()
-                    val songs = (recents.ifEmpty { favs.ifEmpty { charts } }).take(15).map { preparePlayableSong(it) }
+                    val charts = if (!isOffline && recents.isEmpty() && favs.isEmpty()) {
+                        repo?.getTopChartsSync().orEmpty()
+                    } else {
+                        emptyList()
+                    }
+                    val source = if (isOffline) {
+                        (dls + (recents + favs).filter { isOfflinePlayable(it) }).distinctBy { it.id }
+                    } else {
+                        recents.ifEmpty { favs.ifEmpty { dls.ifEmpty { charts } } }
+                    }
+                    val songs = source.take(15).map { preparePlayableSong(it) }
                     if (songs.isNotEmpty()) {
                         cacheSongsForParent(CATEGORY_RECENT, songs)
-                        (applicationContext as? SpringApplication)?.playerManager?.syncExternalPlayback(songs, songs.first())
+                        app?.playerManager?.syncExternalPlayback(songs, songs.first())
                         future.set(MediaSession.MediaItemsWithStartPosition(songs.map { it.toMediaItem() }, 0, 0L))
                     } else {
                         future.setException(IllegalStateException("No songs available to resume"))
@@ -992,18 +1709,18 @@ class SpringMediaLibraryService : MediaLibraryService() {
             coverUrl: String? = null,
             iconRes: Int = R.drawable.ic_auto_music,
             mediaType: Int = MediaMetadata.MEDIA_TYPE_FOLDER_MIXED,
-            browsableStyle: Int = CONTENT_STYLE_LIST,
-            playableStyle: Int = CONTENT_STYLE_LIST,
+            browsableStyle: Int = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+            playableStyle: Int = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
             groupTitle: String? = null
         ): MediaItem {
             val extras = Bundle().apply {
-                putInt(KEY_CONTENT_STYLE_BROWSABLE, browsableStyle)
-                putInt(KEY_CONTENT_STYLE_PLAYABLE, playableStyle)
+                putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, browsableStyle)
+                putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, playableStyle)
                 if (!groupTitle.isNullOrBlank()) {
-                    putString("android.media.browse.CONTENT_STYLE_GROUP_TITLE_HINT", groupTitle)
+                    putString(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_GROUP_TITLE, groupTitle)
                 }
             }
-            val artwork = if (!coverUrl.isNullOrBlank()) Uri.parse(coverUrl) else drawableUri(iconRes)
+            val artwork = if (!coverUrl.isNullOrBlank()) coverUrl.toUri() else drawableUri(iconRes)
             val metadata = MediaMetadata.Builder()
                 .setTitle(title)
                 .setSubtitle(subtitle)
@@ -1027,7 +1744,8 @@ class SpringMediaLibraryService : MediaLibraryService() {
     }
 
     private class VectorAwareBitmapLoader(
-        private val context: Context
+        private val context: Context,
+        private val scope: CoroutineScope
     ) : BitmapLoader {
         private val delegate = DataSourceBitmapLoader(context)
 
@@ -1045,9 +1763,9 @@ class SpringMediaLibraryService : MediaLibraryService() {
                 if (resId != 0) {
                     val drawable = ContextCompat.getDrawable(context, resId)
                     if (drawable != null) {
-                        val width = drawable.intrinsicWidth.takeIf { it > 0 } ?: 128
-                        val height = drawable.intrinsicHeight.takeIf { it > 0 } ?: 128
-                        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                        val width = drawable.intrinsicWidth.takeIf { it > 0 }?.coerceAtLeast(192) ?: 192
+                        val height = drawable.intrinsicHeight.takeIf { it > 0 }?.coerceAtLeast(192) ?: 192
+                        val bitmap = createBitmap(width, height)
                         val canvas = Canvas(bitmap)
                         drawable.setBounds(0, 0, canvas.width, canvas.height)
                         drawable.draw(canvas)
@@ -1059,6 +1777,37 @@ class SpringMediaLibraryService : MediaLibraryService() {
                     }
                 }
             }
+
+            val scheme = uri.scheme?.lowercase()
+            if (scheme == "http" || scheme == "https") {
+                val future = SettableFuture.create<Bitmap>()
+                scope.launch {
+                    try {
+                        val optimized = ArtworkUrlOptimizer.optimizeUrl(uri.toString(), targetSizeDp = 160)
+                        val req = Request.Builder()
+                            .url(optimized)
+                            .header("Accept", "image/webp,image/png,image/jpeg,*/*;q=0.8")
+                            .build()
+                        OptimizedNetworkStack.imageClient.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) {
+                                future.setException(IllegalStateException("HTTP ${resp.code} loading car artwork"))
+                                return@use
+                            }
+                            val bytes = resp.body?.bytes()
+                            val bitmap = bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                            if (bitmap != null) {
+                                future.set(bitmap)
+                            } else {
+                                future.setException(IllegalStateException("Failed to decode car artwork bytes"))
+                            }
+                        }
+                    } catch (e: Exception) {
+                        future.setException(e)
+                    }
+                }
+                return future
+            }
+
             return delegate.loadBitmap(uri)
         }
     }

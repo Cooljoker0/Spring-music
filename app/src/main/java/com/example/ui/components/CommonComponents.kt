@@ -17,12 +17,10 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -71,12 +69,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.example.core.network.AdaptiveNetworkManager
+import com.example.core.perf.ArtworkUrlOptimizer
+import com.example.core.perf.DataSaverPreferences
 import com.example.data.model.Song
 import com.example.ui.theme.CustomAppTheme
 import com.example.ui.theme.DarkGlassOpaque
@@ -94,6 +96,36 @@ import com.example.ui.theme.WhiteHighlightSoft
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.abs
 import kotlin.math.sin
+
+@Composable
+fun SpringArtworkImage(
+    url: String,
+    contentDescription: String?,
+    modifier: Modifier = Modifier,
+    sizeDp: Int = 150,
+    contentScale: ContentScale = ContentScale.Crop,
+    alpha: Float = 1f,
+    enableThumbnailPlaceholder: Boolean = sizeDp > 180
+) {
+    val context = LocalContext.current
+    val networkStatus by AdaptiveNetworkManager.networkStatus.collectAsState()
+    val dataSaver by DataSaverPreferences.settings.collectAsState()
+    val request = remember(url, sizeDp, networkStatus.tier, dataSaver.dataSaverEnabled, dataSaver.artworkQuality) {
+        ArtworkUrlOptimizer.buildRequest(
+            context = context,
+            rawUrl = url,
+            targetSizeDp = sizeDp,
+            enableThumbnailPlaceholder = enableThumbnailPlaceholder
+        )
+    }
+    AsyncImage(
+        model = request,
+        contentDescription = contentDescription,
+        modifier = modifier,
+        contentScale = contentScale,
+        alpha = alpha
+    )
+}
 
 fun Modifier.bouncyClick(
     enabled: Boolean = true,
@@ -202,7 +234,7 @@ fun InteractiveWaveformScrubber(
     val baseBars = remember(seedKey) {
         val seed = abs(seedKey.hashCode())
         List(44) { idx ->
-            val wave = 0.36f + 0.54f * abs(sin((idx * 0.42f) + (seed % 17))).toFloat()
+            val wave = 0.36f + 0.54f * abs(sin((idx * 0.42f) + (seed % 17)))
             wave.coerceIn(0.22f, 1.0f)
         }
     }
@@ -350,11 +382,11 @@ fun SongRowItem(
             contentAlignment = Alignment.Center
         ) {
             if (song.coverUrl.isNotBlank()) {
-                AsyncImage(
-                    model = song.coverUrl,
+                SpringArtworkImage(
+                    url = song.coverUrl,
                     contentDescription = "Cover for ${song.title}",
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
+                    sizeDp = 50,
+                    modifier = Modifier.fillMaxSize()
                 )
             } else {
                 Icon(
@@ -594,11 +626,11 @@ fun MiniPlayer(
                     contentAlignment = Alignment.Center
                 ) {
                     if (song.coverUrl.isNotBlank()) {
-                        AsyncImage(
-                            model = song.coverUrl,
+                        SpringArtworkImage(
+                            url = song.coverUrl,
                             contentDescription = "Cover for ${song.title}",
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Crop
+                            sizeDp = 44,
+                            modifier = Modifier.fillMaxSize()
                         )
                     } else {
                         Icon(
@@ -747,11 +779,11 @@ fun SpotifyQuickPickCard(
                     modifier = Modifier.size(22.dp)
                 )
             } else if (coverUrl.isNotBlank()) {
-                AsyncImage(
-                    model = coverUrl,
+                SpringArtworkImage(
+                    url = coverUrl,
                     contentDescription = title,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
+                    sizeDp = 58,
+                    modifier = Modifier.fillMaxSize()
                 )
             } else {
                 Icon(
@@ -803,11 +835,11 @@ fun SpotifyMediaCard(
             contentAlignment = Alignment.Center
         ) {
             if (coverUrl.isNotBlank()) {
-                AsyncImage(
-                    model = coverUrl,
+                SpringArtworkImage(
+                    url = coverUrl,
                     contentDescription = title,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
+                    sizeDp = 150,
+                    modifier = Modifier.fillMaxSize()
                 )
             } else {
                 Icon(
@@ -846,10 +878,8 @@ fun SpotifyMediaCard(
 @Composable
 fun SpotifyBrowseTile(
     title: String,
-    colorHex: Long,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    secondaryColorHex: Long? = null,
     artworkUrl: String = "",
     subtitle: String = "Explore"
 ) {
@@ -863,11 +893,11 @@ fun SpotifyBrowseTile(
             .bouncyClick { onClick() }
     ) {
         if (artworkUrl.isNotBlank()) {
-            AsyncImage(
-                model = artworkUrl,
+            SpringArtworkImage(
+                url = artworkUrl,
                 contentDescription = null,
+                sizeDp = 140,
                 modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
                 alpha = 0.54f
             )
         }
